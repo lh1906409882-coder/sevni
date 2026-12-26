@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#060914">
+<title>圣诞树</title>
+<style>
+html,body{margin:0;height:100%;background:#060914;overflow:hidden}
+canvas{position:fixed;left:0;top:0;display:block;touch-action:none;cursor:pointer;outline:none;image-rendering:pixelated;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+canvas:focus-visible{outline:2px solid #ffc27a;outline-offset:-6px}
+#hint{position:fixed;left:0;right:0;bottom:calc(24px + env(safe-area-inset-bottom));margin:0;padding:0 24px;text-align:center;pointer-events:none;color:#e8edfa;font:400 18px/1.5 KaiTi,"Kaiti SC",STKaiti,serif;letter-spacing:.08em;opacity:0;transition:opacity .7s}
+#hint.on{opacity:1}
+body:not([data-state=dark]) #hint{bottom:auto;top:calc(20px + env(safe-area-inset-top));text-align:left;padding-right:84px;font-size:17px}
+button{border:0;cursor:pointer;font:inherit;-webkit-tap-highlight-color:transparent}
+[hidden]{display:none!important}
+button:focus-visible{outline:2px solid #ffc27a;outline-offset:2px}
+#song{position:fixed;right:calc(16px + env(safe-area-inset-right));top:calc(14px + env(safe-area-inset-top));width:44px;height:44px;padding:0;border-radius:50%;background:#141b33;color:#ffe3bd}
+#song:hover{background:#202a4c}
+#song svg{display:block;margin:auto}
+#song[aria-pressed=true] .off{display:none}
+#song[aria-pressed=false]{color:#a9b8d6}
+#gifts button{position:fixed;padding:0;background:none;border-radius:10px;touch-action:manipulation}
+dialog{position:fixed;margin:0;padding:12px 12px 0;border:0;border-radius:4px;background:#f6f3ee;color:#2a3147;font:400 17px/1 KaiTi,"Kaiti SC",STKaiti,serif;opacity:1;transition:opacity .28s;max-width:none;max-height:none;overflow:hidden}
+@starting-style{dialog[open]{opacity:0}}
+dialog::backdrop{background:rgba(4,6,14,.55)}
+dialog img{display:block;background:#dfe3ea}
+dialog p{display:flex;justify-content:space-between;align-items:center;margin:0;height:56px}
+dialog button{height:44px;padding:0 12px;background:none;color:inherit;letter-spacing:.06em;border-radius:6px}
+dialog button:hover{background:#e6e1d8}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0" role="img" aria-label="夜空里一棵由光点聚成的圣诞树，光带绕树五圈，树顶一颗会呼吸的星星，圣诞老人驾着雪橇绕着它飞。按空格点亮，左右方向键转动。"></canvas>
+<p id="hint" aria-live="polite"></p>
+<div id="gifts" hidden></div>
+<input id="pick" type="file" accept="image/*" multiple hidden>
+<dialog id="photo" aria-label="礼物里的照片"><img id="pic" alt="你放进礼物里的照片"><p><button id="swap" type="button">换一张</button><button id="take" type="button">拿出来</button><button id="shut" type="button" autofocus>收回去</button></p></dialog>
+<button id="song" type="button" title="We Wish You a Merry Christmas" aria-label="We Wish You a Merry Christmas，音乐开关" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17.5V5.8l10-2v11.4"/><ellipse cx="6.4" cy="17.6" rx="2.6" ry="2.1"/><ellipse cx="16.4" cy="15.3" rx="2.6" ry="2.1"/><path class="off" d="M3.5 3.5l17 17"/></svg></button>
+<script>
+'use strict';
+/* No WebGL on purpose: the browser this is made for has hardware acceleration switched off, where 3D runs at 10 fps.
+   Every point of light is added into a small buffer by hand and the browser only enlarges the result. */
+const cv = document.getElementById('c'), ctx = cv.getContext('2d', { alpha: false }), hint = document.getElementById('hint'), songBtn = document.getElementById('song');
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const say = s => { if (s) hint.textContent = s; hint.classList.toggle('on', !!s); };
+const lerp = (a, b, t) => a + (b - a) * t, clamp = (x, a, b) => x < a ? a : x > b ? b : x, ease = t => t * t * (3 - 2 * t), TAU = 2 * Math.PI;
+const rng = s => () => { s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const R = rng(1225), bell = () => (R() + R() + R()) / 1.5 - 1;
+const add = (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = a => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const ARC = Float32Array.from({ length: 10240 }, (_, i) => Math.sin(i / 8192 * TAU));      // fine sine table; cosine is the same table a quarter further on
+const SIN = Float32Array.from({ length: 1024 }, (_, i) => Math.sin(i / 1024 * TAU)), GLINT = SIN.map(v => Math.pow(.5 + .5 * v, 3));      // slow sway, and a twinkle with short peaks
+
+/* ---------- the tree's outline ---------- */
+const TIP = 6, TOPPER = 6.5, TURNS = 5;
+const skirt = y => .62 * Math.exp(-y * 2.1);                                    // how far the hem flares out near the ground
+const crown = y => .035 + 2.05 * Math.pow(clamp(1 - y / TIP, 0, 1), 1.10) + skirt(y);
+const GREEN = [.16, .84, .50], GOLD = [1, .66, .27], ROSE = [1, .28, .40], ICE = [.70, .84, 1], WARM = [1, .80, .52];
+const tint = (a, b, t) => a.map((v, i) => lerp(v, b[i], t));
+
+/* body: r, y, angle, phase, colour ... kept in flat arrays so ten thousand of them cost under a millisecond */
+/* Single-line letters from EMS Allure (SIL Open Font License; Sheldon B. Michaels, Windell H. Oskay, after Allura by Rob Leuschke), joined into two words. */
+const MERRY = ['22,54 30,57 34,61 38,65 41,69 43,70 37,53 29,32 21,15 13,2 6,-4 0,-6 -4,-2 -2,5 9,19 25,36 45,54 57,61 65,63 72,61 76,51 74,32 72,19 69,8 71,8 78,20 96,46 104,57 111,62 116,61 117,59 119,54 115,43 111,35 107,26 105,18 105,10 108,2 118,4 129,13 132,18', '142,17 150,21 157,25 160,31 159,35 153,36 141,29 137,25 132,19 129,14 128,9 130,4 138,1 152,4 157,8 163,14 167,18', '167,18 173,29 185,46 174,39 174,37 176,36 196,35 184,21 178,10 179,2 188,3 199,13 203,18', '203,18 210,29 222,46 211,39 211,37 213,36 232,35 221,21 215,10 216,2 225,3 236,13 240,18', '252,31 244,23 240,19 239,13 238,9 240,5 245,3 250,5 261,15 272,28 277,33 280,33 271,14 262,-10 254,-23 246,-35 241,-40 230,-39 227,-35 231,-25 242,-17 256,-7 270,1 284,12 289,18'];
+const CHRISTMAS = ['30,36 40,37 53,44 62,53 66,61 64,68 56,71 38,66 25,58 11,42 4,28 1,13 6,3 19,-3 35,-2 48,3 60,11 67,19', '66,18 80,32 103,48 114,61 116,70 108,72 101,66 95,59 87,46 79,31 70,3 80,15 88,25 98,32 102,33 104,31 103,26 98,18 95,8 97,2 104,2 110,6 117,13 122,18', '122,18 129,29 141,46 130,39 130,37 131,36 151,35 140,21 133,10 135,2 144,3 155,13 159,18', '159,18 166,24 168,33 158,9 160,2 167,1 175,7 180,13 184,18', '174,48 171,44', '184,18 188,22 190,26 194,33 199,39 212,45 216,45 221,44 222,41 221,38 220,37', '192,27 194,23 203,18 207,14 206,9 202,3 195,-1 190,-3 184,-3 183,-2 183,2 185,3', '214,18 219,22 222,26 228,34 235,46 239,51 235,52 218,15 216,7 219,2 227,3 236,11 243,18', '222,35 243,36', '243,18 251,26 254,32 243,3 250,10 263,25 269,31 274,34 276,34 277,31 276,27 267,11 278,20 286,26 295,29 291,23 286,9 287,4 293,2 302,7 312,18', '364,18 361,13 355,8 348,3 342,2 339,6 340,14 344,27 343,24 332,15 322,6 313,2 309,7 309,15 318,26 330,33 338,36 346,36 347,34', '364,18 368,22 371,26 374,33 379,39 392,45 397,45 402,44 402,41 402,38 400,37', '373,27 375,23 384,18 387,14 387,9 383,3 375,-1 371,-3 365,-3 364,-2 364,2 366,3'];
+const BODY = 13000, body = { r: new Float32Array(BODY), y: new Float32Array(BODY), c: new Float32Array(BODY), s: new Float32Array(BODY), p: new Float32Array(BODY), v: new Float32Array(BODY), a: new Float32Array(BODY), b: new Float32Array(BODY), o: new Float32Array(BODY), h: new Uint8Array(BODY), q: new Float32Array(BODY * 3), k: new Float32Array(BODY * 3) };
+for (let i = 0; i < BODY; i++) {
+  const tier = R() * 9 | 0, f = Math.pow(R(), 1.7), y = TIP * Math.pow((tier + f) / 9, 1.06) * (1 - .02 * R()) + .04, t = y / TIP;      // nine soft tiers, each fuller at its lower edge
+  const r = crown(y) * (1.05 - .17 * f * (1 - .5 * t)) * (1 - .42 * Math.pow(R(), 2.6)), a = R() * TAU, warm = R();
+  const col = tint(tint(warm < .74 ? GREEN : warm < .92 ? GOLD : ICE, ICE, .55 * Math.exp(-y * 2.2)), GOLD, .75 * clamp((t - .86) / .14, 0, 1));
+  body.r[i] = r; body.y[i] = y; body.c[i] = Math.cos(a); body.s[i] = Math.sin(a); body.p[i] = R() * 1024; body.v[i] = 22 + 60 * R(); body.a[i] = .010 + .030 * R(); body.o[i] = t * .62 + R() * .16;
+  const kind = R(), shade = R();                // mostly fine dust, some grains, and one in thirty a spark with its own small rays
+  body.b[i] = (kind < .72 ? 420 + 620 * R() : kind < .966 ? 1100 + 1500 * R() : 3400 + 1800 * R()) * (1.24 - .60 * f); body.h[i] = kind < .966 ? 0 : 1;
+  col.forEach((v, j) => body.k[i * 3 + j] = v * (warm < .74 ? [.55 + 1.5 * shade * shade, .84 + .28 * shade, 1.28 - .55 * shade][j] : 1));      // greens run from deep teal to fresh yellow-green
+  const d = 3 + 7 * R(), e = R() * TAU; body.q[i * 3] = Math.cos(e) * d; body.q[i * 3 + 1] = 7.6 * R() - .4; body.q[i * 3 + 2] = Math.sin(e) * d;                                               // where it drifts before the tree forms
+}
+/* hem: pleats of light running outwards over the ground */
+const HEM = 7600, FOLDS = 24, hem = Array.from({ length: HEM }, () => { const f = R() * FOLDS | 0; return { f: f / FOLDS * TAU, w: bell() * .070, q: R(), p: R() * 1024, v: 30 + 50 * R(), b: 520 + 2300 * Math.pow(R(), 4), h: R(), k: tint(R() < .3 ? GOLD : GREEN, ICE, .25 + .6 * R()), n: .5 + .5 * Math.sin(f * 2.4) }; });
+const HEMR = new Float32Array(1025), HEMY = new Float32Array(1025), HEMV = new Float32Array(1025); for (let i = 0; i <= 1024; i++) { const g = i / 1024; HEMR[i] = Math.pow(g, 1.30); HEMY[i] = 1.42 * Math.pow(1 - g, 2.7); HEMV[i] = Math.min(1, g * 5) * Math.pow(1 - g, .80); }
+/* the ribbon: exactly five turns, sampled evenly along its length */
+const ribbon = [];
+{
+  const at = u => { const y = .52 + 5.32 * Math.pow(u, .93); return [y, crown(y) * 1.05 + .09, u * TURNS * TAU]; };
+  let len = 0; const cum = [0]; for (let i = 1; i <= 4000; i++) { const [y0, r0] = at((i - 1) / 4000), [y1, r1] = at(i / 4000), d = TURNS * TAU / 4000; len += Math.hypot(y1 - y0, r1 - r0, (r0 + r1) / 2 * d); cum.push(len); }
+  for (let i = 0, k = 0; i < 3600; i++) { const g = i / 3599 * len; while (k < 3999 && cum[k + 1] < g) k++; const u = (k + (g - cum[k]) / (cum[k + 1] - cum[k])) / 4000, [y, r, a] = at(u); ribbon.push({ u, y, r, c: Math.cos(a), s: Math.sin(a), w: .070 * (1 - .62 * u), g: i / 3599, p: R() * 1024, d: bell(), e: bell(), m: R() }); }
+}
+const spark = Array.from({ length: 640 }, () => ({ g: R(), y: bell() * .16, r: .02 + .20 * R(), p: R() * 1024, v: 50 + 90 * R(), b: 300 + 900 * Math.pow(R(), 3), s: .006 + .010 * R(), big: R() < .16 }));
+const charms = Array.from({ length: 46 }, (_, i) => { const y = .55 + 4.9 * Math.pow((i + .5) / 46, 1.25), a = i * 2.39996; return { y, r: crown(y) * .99, c: Math.cos(a), s: Math.sin(a), p: R() * 1024, v: 26 + 26 * R(), k: [GOLD, ROSE, ICE, GOLD][i % 4] }; });
+/* the star on top, out of light like everything else: an outline, five ridges, a filling, and a few sparks that rise off it */
+const topDots = Array.from({ length: 1100 }, (_, i) => {
+  const corner = k => { const a = k * Math.PI / 5, r = k % 2 ? .43 : 1; return [Math.sin(a) * r, Math.cos(a) * r]; }, rim = i < 440, ridge = !rim && i < 620, k = i % 10, e = R(), [a, b] = [corner(k), corner(k + 1)], tip = corner(k - k % 2);
+  const m = rim ? 1 - .04 * R() : ridge ? Math.sqrt(R()) : Math.sqrt(R()) * .94, x = ridge ? tip[0] : lerp(a[0], b[0], e), y = ridge ? tip[1] : lerp(a[1], b[1], e);
+  return { x: x * m, y: y * m, z: (R() < .5 ? -1 : 1) * .28 * (1 - m), p: R() * 1024, v: 30 + 60 * R(), b: rim ? 900 + 700 * R() : ridge ? 700 + 500 * R() : 240 + 800 * Math.pow(R(), 2.5), k: tint(GOLD, [1, .93, .78], rim || ridge ? .35 + .4 * R() : .5 * R()) };
+});
+const topSparks = Array.from({ length: 26 }, () => ({ g: R(), x: bell() * .30, s: .10 + .10 * R(), p: R() * 1024, b: 500 + 900 * R() }));
+const motes = Array.from({ length: 220 }, () => { const a = R() * TAU, r = 2.4 + 5 * R(); return { r, c: Math.cos(a), s: Math.sin(a), y: 7.4 * R(), p: R() * 1024, v: 14 + 26 * R(), up: .03 + .07 * R(), b: 140 + 420 * R() * R(), k: R() < .6 ? WARM : ICE }; });
+
+/* ---------- presents at both edges: tall ones behind, small ones in front, some stacked ---------- */
+/* side, distance in from the screen edge, z, width, height, depth, turn, paper, ribbon, pattern, stands on */
+const BOXES = [[-1, 1.15, -.5, 1.55, 1.20, 1.35, .30, ROSE, GOLD, 1], [-1, 1.20, -.5, .95, .72, .90, -.35, GREEN, ICE, 2, 0], [-1, 2.45, .75, 1.00, .78, .95, -.30, ICE, ROSE, 0], [-1, .75, 1.75, .70, .52, .66, .45, GOLD, GREEN, 1],
+  [1, .95, -.4, 1.05, 2.25, 1.00, -.32, GREEN, GOLD, 2], [1, 2.25, .15, 1.30, .88, 1.15, .28, GOLD, ROSE, 1], [1, 2.25, .15, .84, .68, .78, -.45, ROSE, ICE, 0, 5], [1, 1.05, 1.70, .82, .62, .76, .22, ICE, GREEN, 2]];
+const gifts = BOXES.map(() => ({ open: 0, v: 0, want: 0, near: false, dots: [], faces: [], x: 0, y: 0, z: 0 })), giftBox = document.getElementById('gifts');
+gifts.forEach((g, i) => { const b = g.button = document.createElement('button'); b.type = 'button'; b.onclick = () => tapGift(i); b.onpointerenter = b.onfocus = () => g.near = true; b.onpointerleave = b.onblur = () => g.near = false; });
+giftBox.append(...[0, 1, 4, 5, 6, 2, 3, 7].map(i => gifts[i].button));                // what stands in front is clicked first
+function wrap() {                             // screen positions only change with the window, so they are worked out here once
+  const r = rng(31), half = Math.min(W / 2 / S, 11), k = tall ? .54 : 1, top = Math.min(...words.map(q => q.y)) - 4; let dz = tall ? 5.2 : 0; while (dz > 0 && place(0, 0, dz + 1.35)[1] > top) dz -= .1; const done = [], nudge = [];      // on a short phone screen the presents step back so they stay above the greeting
+  BOXES.forEach(([side, off, z0, w, h, d, turn, paper, tape, kind, on], i) => {
+    const g = gifts[i], z = z0 * k + dz, zoom = FAR / (FAR - z * cp), reach = (w * Math.cos(turn) + d * Math.abs(Math.sin(turn))) / 2 * k * zoom + .20, wish = half - off * k - (tall ? .05 : .25); nudge[i] = on === undefined ? Math.min(wish, (half - reach) / zoom) : nudge[on]; const x0 = side * nudge[i],      /* whole boxes only, never cut by the edge */ y0 = on === undefined ? 0 : done[on]; w *= k; h *= k; d *= k; done[i] = y0 + h; g.on = on; g.dots = []; g.faces = [];
+    const c = Math.cos(turn), n = Math.sin(turn), at = (a, b, e) => place(x0 + a * c + e * n, y0 + b, z + e * c - a * n), put = (lid, a, b, e, col, v) => { const [x, y] = at(a, b, e); g.dots.push([x, y, col[0] * v, col[1] * v, col[2] * v, r() * 1024, 24 + 60 * r(), lid, r() - .5, r() - .5]); };
+    const box = (lid, w, d, y, h) => {
+      const F = [[[0, 0, 1], [1, 0, 0], w, .95], [[0, 0, -1], [-1, 0, 0], w, .95], [[1, 0, 0], [0, 0, -1], d, .55], [[-1, 0, 0], [0, 0, 1], d, .55]].map(([m, a, l, s]) => ({ m, a, l, s, p: (u, v) => [a[0] * u * l + m[0] * w / 2, y + v * h, a[2] * u * l + m[2] * d / 2], h })); if (lid) F.push({ m: [0, 1, 0], l: w, s: 1.15, p: (u, v) => [u * w, y + h, (v - .5) * d], h: d, top: true });
+      for (const f of F) {
+        if ((f.m[2] * c - f.m[0] * n) * cp + f.m[1] * sp < .02) continue; const q = [[-.5, 0], [.5, 0], [.5, 1], [-.5, 1]].map(([u, v]) => at(...f.p(u, v))); g.faces.push({ lid, q, k: paper.map(v => v * 95 * f.s) }); const tw = (.075 * k + .02) / f.l, th = (.075 * k + .02) / f.h, silk = tape.map(v => v * 300 * f.s); if (lid && !f.top) { const [a, b] = q, m = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 1.4); for (let j = 0; j < m; j++) g.seam.push([lerp(a[0], b[0], j / m), lerp(a[1], b[1], j / m), r() * 1024]); }
+        g.faces.push({ lid, q: [[-tw, 0], [tw, 0], [tw, 1], [-tw, 1]].map(([u, v]) => at(...f.p(u, v))), k: silk }); if (f.top) g.faces.push({ lid, q: [[-.5, .5 - th], [.5, .5 - th], [.5, .5 + th], [-.5, .5 + th]].map(([u, v]) => at(...f.p(u, v))), k: silk });
+        for (let j = f.l * f.h * S * S / (8 * Math.pow(fine, 1.3)) * (f.top ? .45 : 1); j > 0; j--) {
+          const u = r() - .5, v = r(), a = u * f.l, b = v * f.h, band = Math.abs(a) < .085 * k + .02 || f.top && Math.abs(b - f.h / 2) < .085 * k + .02;
+          const mark = kind === 1 ? ((a + b) / k * 2.6 % 1 + 1) % 1 < .38 : kind === 2 ? Math.hypot(((a / k * 3.4 % 1) + 1) % 1 - .5, ((b / k * 3.4 % 1) + 1) % 1 - .5) < .24 : false; put(lid, ...f.p(u, v), band ? tape : mark ? tint(paper, WARM, .55) : paper, (band ? 900 : mark ? 720 : 300) * f.s * (.55 + .9 * r()));
+        }
+        q.forEach(([x, y], j) => { const [a, b] = q[(j + 1) & 3], m = Math.hypot(a - x, b - y) / 1.25; for (let t = 0; t < m; t++) g.dots.push([lerp(x, a, t / m), lerp(y, b, t / m), ...tint(paper, WARM, .35).map(v => v * 480 * f.s), r() * 1024, 24 + 60 * r(), lid, r() - .5, r() - .5]); });
+      }
+    };
+    g.seam = []; box(0, w, d, 0, h * .78); g.inside = [[-.5, -.5], [.5, -.5], [.5, .5], [-.5, .5]].map(([u, v]) => at(u * w, h * .78, v * d)); box(1, w + .07 * k, d + .07 * k, h * .78, h * .22);
+    const l = .17 * k + .17 * Math.min(w, d); for (const m of [-1, 1]) for (let t = 0; t < 1; t += .8 / (l * S * 2.4)) { const e = Math.sin(Math.PI * t); for (const o of [-.045, 0, .045]) put(1, m * l * Math.pow(e, .8), h + .03 * k + l * (.42 * Math.sin(TAU * t) + .52 * e), o * k + .02, tape, 760); if (t < .8) put(1, m * l * .9 * t, h + .05 * k - .06 * k * t, d * .28 * t + .05, tape, 800); }
+    const all = g.dots; let x1 = W, y1 = H, x2 = 0, y2 = 0; for (const q of all) { x1 = Math.min(x1, q[0]); x2 = Math.max(x2, q[0]); y1 = Math.min(y1, q[1]); y2 = Math.max(y2, q[1]); }
+    [g.x, g.y] = at(0, h * .78, 0); g.w = w * S; g.i = i; const u = per, st = g.button.style; st.left = x1 / u + 'px'; st.top = y1 / u + 'px'; st.width = (x2 - x1) / u + 'px'; st.height = (y2 - y1) / u + 'px';
+  });
+}
+const fill = (q, dy, k) => {                  // one flat face; also hides what stands behind it
+  let a = H, z = 0; for (const p of q) { a = Math.min(a, p[1] + dy); z = Math.max(z, p[1] + dy); }
+  for (let j = Math.max(0, Math.ceil(a)); j <= z && j < H; j++) {
+    let l = W, r = -1; for (let i = 0; i < 4; i++) { const [x0, y0] = q[i], [x1, y1] = q[(i + 1) & 3], u = (j - dy - y0) / (y1 - y0); if (u >= 0 && u <= 1) { const x = x0 + (x1 - x0) * u; if (x < l) l = x; if (x > r) r = x; } }
+    l = Math.max(0, Math.round(l)); r = Math.min(W - 1, Math.round(r)); if (r < l) continue; for (let i = l, m = (j * W + l) * 3; i <= r; i++, m += 3) { L[m] = k[0]; L[m + 1] = k[1]; L[m + 2] = k[2]; } mk.fill(1, j * W8 + (l >> 3), j * W8 + (r >> 3) + 1);
+  }
+};
+function drawGifts() {
+  const a = ease(clamp((s.P - .5) / .5, 0, 1)); if (!a) return; const t = s.t, lift = i => { const g = gifts[i]; return (g.on === undefined ? 0 : lift(g.on) + gifts[g.on].open * .5 * S * (tall ? .6 : 1)); };
+  const still = a === 1 && !fly && gifts.every(g => !g.near && !g.want && g.open < .002); held = still && masks[stamp & 1] ? stamp & 1 : -1;      // while nobody touches them the two piles take turns: their slow twinkle needs no more
+  for (const pile of [0, 1]) {
+  if (pile === held) continue; const all = mk; if (piles[pile]?.length !== all.length) piles[pile] = new Uint8Array(all.length); mk = piles[pile].fill(0);
+  for (const i of pile ? [4, 5, 6, 7] : [0, 1, 2, 3]) {
+    const g = gifts[i], base = -lift(i), up = base - g.open * .5 * S * (tall ? .6 : 1), full = photos[i], away = (1 - a) * 60, live = a * (.5 + .5 * gain) * (1 + .25 * s.beat + (g.near ? .55 : 0) + (full ? .30 : 0));
+    if (a > .6) for (const f of g.faces) if (!f.lid) fill(f.q, base, f.k);
+    for (const lid of [0, 1]) {
+      if (lid) { if (g.open > .02) { fill(g.inside, base, [620 * g.open, 400 * g.open, 170 * g.open]); glow(g.x, g.y + base, haloWide, 900 * g.open, 640 * g.open, 330 * g.open); glow(g.x, g.y + base, K9, 5200 * g.open, 4000 * g.open, 2300 * g.open); } if (a > .6) for (const f of g.faces) if (f.lid) fill(f.q, up, f.k); }
+      const dy = lid ? up : base; for (const q of g.dots) if (q[7] === lid) { const v = live * (.50 + .95 * GLINT[(q[5] + t * q[6]) & 1023]); dot(q[0] + q[8] * away, q[1] + dy + q[9] * away, q[2] * v, q[3] * v, q[4] * v); }
+    }
+    if (full && a === 1) { const v = (.70 + .30 * SIN[(t * 150 + i * 200) & 1023]) * (1 - Math.min(1, g.open)); if (v > 0) g.seam.forEach(([x, y, p], j) => { const e = v * (.6 + .8 * GLINT[(p + t * 60) & 1023]); dot(x, y + up, 2600 * e, 1900 * e, 950 * e); if (j % Math.round(5 * fine) === 0) glow(x, y + up + 1, K9, 1150 * v, 700 * v, 260 * v); }); }      // light leaks out under the lid of a present with a photo in it
+  }
+  masks[pile] = still ? mk : null; const from = new Uint32Array(mk.buffer), to = new Uint32Array(all.buffer); for (let i = 0; i < to.length; i++) to[i] |= from[i]; mk = all;
+  }
+}
+let held = -1; const masks = [null, null], piles = [];
+
+/* ---------- photos: kept in this browser only, never sent anywhere ---------- */
+const photos = BOXES.map(() => null), pick = document.getElementById('pick'), card = document.getElementById('photo'), pic = document.getElementById('pic'); let slot = 0, fly = null;
+const db = new Promise((ok, no) => { const r = indexedDB.open('xmas-tree', 1); r.onupgradeneeded = () => r.result.createObjectStore('photos'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }); db.catch(() => { /* reported when something is saved */ });
+const store = (mode, f) => db.then(d => new Promise((ok, no) => { const t = d.transaction('photos', mode), r = f(t.objectStore('photos')); t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => no(t.error); }));
+const tell = (text, ms = 5000) => { say(text); clearTimeout(tell.t); tell.t = setTimeout(() => say(''), ms); };
+const label = i => { const b = gifts[i].button, text = photos[i] ? '看照片' : '放照片'; b.title = text; b.setAttribute('aria-label', `第 ${i + 1} 个礼物，${text}`); };
+async function unpack(i, blob) {              // remember the picture, and a few thousand of its points for the flight out of the box
+  const m = await createImageBitmap(blob), n = Math.sqrt(5200 / (m.width * m.height)), w = Math.max(8, Math.round(m.width * n)), h = Math.max(8, Math.round(m.height * n)), k = Object.assign(document.createElement('canvas'), { width: w, height: h }).getContext('2d');
+  k.imageSmoothingQuality = 'high'; k.drawImage(m, 0, 0, w, h); if (photos[i]) URL.revokeObjectURL(photos[i].url); photos[i] = { url: URL.createObjectURL(blob), w: m.width, h: m.height, cols: w, rows: h, px: k.getImageData(0, 0, w, h).data }; m.close(); label(i);
+}
+async function shrink(file) {                 // 1600 pixels are plenty here and keep the store small
+  const m = await createImageBitmap(file), n = Math.min(1, 1600 / Math.max(m.width, m.height)), c = Object.assign(document.createElement('canvas'), { width: Math.max(1, Math.round(m.width * n)), height: Math.max(1, Math.round(m.height * n)) }), k = c.getContext('2d');
+  k.fillStyle = '#fff'; k.fillRect(0, 0, c.width, c.height); k.imageSmoothingQuality = 'high'; k.drawImage(m, 0, 0, c.width, c.height); m.close(); return new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(new Error('empty image')), 'image/jpeg', .88));
+}
+async function fillGifts(files, first) {      // the first photo goes where you clicked, the rest into the empty ones
+  let shown = false, broken = 0, spare = 0, lost = false;
+  for (const file of files) {
+    const i = shown ? photos.findIndex(p => !p) : first; if (i < 0) { spare++; continue; }
+    try { const blob = await shrink(file); await unpack(i, blob); if (!shown) { shown = true; show(first); } const raw = await blob.arrayBuffer(); await store('readwrite', o => o.put(raw, i)).catch(() => lost = true); } catch { broken++; }
+  }
+  const said = [broken && `${broken} 张打不开，换成 JPG 或 PNG 再试`, spare && `礼物装满了，还有 ${spare} 张没放`, lost && '浏览器没让保存，关掉页面照片就没了'].filter(Boolean).join('；'); if (said) tell(said, 8000);
+}
+function choose(i) { slot = i; pick.value = ''; pick.click(); }
+pick.addEventListener('change', () => { if (pick.files.length) fillGifts([...pick.files], slot); });
+function tapGift(i) { if (photos[i]) show(i); else choose(i); }
+function frameCard(p) { const n = Math.min((innerWidth * .9 - 24) / p.w, (innerHeight * .88 - 68) / p.h, 900 / p.w, 3), w = Math.max(210, Math.round(p.w * n)), h = Math.round(p.h * n * w / Math.max(1, Math.round(p.w * n))); return { w, h, x: (innerWidth - w) / 2, y: (innerHeight - h - 68) / 2 + 12 }; }
+function layCard() { const f = frameCard(photos[slot]); pic.width = f.w; pic.height = f.h; card.style.left = f.x - 12 + 'px'; card.style.top = f.y - 12 + 'px'; }
+function show(i) { if (fly && fly.i !== i) gifts[fly.i].want = 0; slot = i; gifts[i].want = 1; pic.src = photos[i].url; fly = { i, k: 0, way: 1 }; if (calm) fly.k = .999; }
+function hide() { if (card.open) card.close(); }
+card.addEventListener('close', () => { if (fly) { fly.way = -1; fly.k = Math.min(1, fly.k); } gifts[slot].button.focus({ preventScroll: true }); gifts[slot].near = false; });
+card.addEventListener('click', e => { if (e.target === card) { const r = card.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) hide(); } });
+document.getElementById('shut').onclick = hide; document.getElementById('swap').onclick = () => { const i = slot; hide(); choose(i); };
+document.getElementById('take').onclick = () => { const i = slot; hide(); URL.revokeObjectURL(photos[i].url); fly = null; gifts[i].want = 0; photos[i] = null; label(i); store('readwrite', o => o.delete(i)).catch(() => tell('没拿干净，下次打开可能还在')); };
+gifts.forEach((_, i) => { label(i); store('readonly', o => o.get(i)).then(b => b && !photos[i] ? unpack(i, b instanceof Blob ? b : new Blob([b], { type: 'image/jpeg' })) : 0).catch(() => { /* nothing saved yet */ }); });
+function drawFlight(dt) {                     // the photo leaves the box as points of light and settles into place
+  if (!fly) return; const p = photos[fly.i], g = gifts[fly.i]; fly.k += fly.way * dt / (fly.way > 0 ? .85 : .5);
+  if (fly.way > 0 && fly.k >= 1 && !card.open) { layCard(); card.showModal(); } if (fly.way < 0 && fly.k <= 0) { fly = null; g.want = 0; return; } if (fly.k > 1.4) return;
+  const f = frameCard(p), u = per, { cols, rows, px: c } = p;
+  for (let j = 0, m = 0; j < rows; j++) for (let i = 0; i < cols; i++, m += 4) {
+    const seed = (i * 37 + j * 91) % 97 / 97, e = ease(clamp(fly.k * 1.35 - seed * .35, 0, 1)); if (e <= 0) continue; const tx = (f.x + (i + .5) / cols * f.w) * u, ty = (f.y + (j + .5) / rows * f.h) * u, w = Math.sin(e * Math.PI), v = 3.1 * (.45 + .55 * e) + 3 * w * seed;
+    dot(lerp(g.x, tx, e) + w * SIN[seed * 1023 | 0] * 26, lerp(g.y, ty, e) - w * (.5 + seed) * .8 * S, (c[m] + 26) * v, (c[m + 1] + 22) * v, (c[m + 2] + 18) * v);
+  }
+}
+
+/* ---------- the light buffer ---------- */
+let block = 0, finest = 0, fine = 1, gain = 1, per = 1, fresh = true, W, H, W8, L, B, BG, Z, img, px, mk, pm, K2, K4, K9, S, cx, cy, stars, words, haloTop, haloWide, tall, stamp = 0;
+const PITCH = .20, cp = Math.cos(PITCH), sp = Math.sin(PITCH), FAR = 24;
+const LUT = Uint8Array.from({ length: 6144 }, (_, i) => Math.round(255 * Math.pow(1 - Math.exp(-i / 840), .88))), inv = c => -840 * Math.log(1 - Math.pow(clamp(c, 0, .99), 1 / .88));
+const NIGHT = Float32Array.from({ length: 64 * 50 }, (_, i) => inv(i / 64 / 255));
+function halo(n, f) { const d = new Float32Array((2 * n + 1) ** 2); for (let y = -n; y <= n; y++) for (let x = -n; x <= n; x++) { const r = Math.hypot(x, y) / (n + .5); d[(y + n) * (2 * n + 1) + x + n] = r < 1 ? f(r) * (1 - r) : 0; } return { n, d }; }
+
+function resize() {
+  const dev = devicePixelRatio || 1, dw = innerWidth * dev, dh = innerHeight * dev;
+  if (!block) { block = Math.max(1, Math.round(dev * .6)); while (dw * dh / block / block > 2.4e6) block++; finest = block; } tall = dw / dh < .8;
+  W = Math.max(64, Math.ceil(dw / block)); H = Math.max(64, Math.ceil(dh / block)); per = dev / block;
+  L = new Float32Array(W * H * 3); const old = kept.get(W + 'x' + H); B = old ? old.B : new Float32Array(W * H * 3); Z = new Float32Array(W * H); 
+  W8 = (W >> 3) + 4 & ~3; mk = new Uint8Array(W8 * (H + 1)); pm = new Uint8Array(W8 * (H + 1)); stamp = 0;                                   // which runs of eight pixels hold light, this frame and the last
+  S = Math.min(H * .715 / 6.95, W / (tall ? 6.3 : 9)); cx = W / 2; cy = Math.min(H * .790, H * .5 + 3.3 * S);
+  fine = clamp(S / 56 * (tall ? .75 : 1), .7, 2.4); gain = Math.pow(fine, 1.15); /* smaller points must be brighter to be seen */ K2 = halo(Math.round(2 * fine), r => .55 * Math.exp(-r * r * 3)); K4 = halo(Math.round(4 * fine), r => .34 * Math.exp(-r * r * 4)); K9 = halo(Math.round(9 * fine), r => .15 * Math.exp(-r * r * 3.5));
+  let r = rng(24);
+  if (!old) {
+  const across = Float32Array.from({ length: W }, (_, x) => Math.exp(-(((x - cx) / (5.6 * S)) ** 2)));
+  for (let y = 0, k = 0, q = 1; y < H; y++) { const down = Math.exp(-(((y - cy + 2.6 * S) / (5 * S)) ** 2)); for (let x = 0; x < W; x++, k += 3) {      // night: a breath of blue behind the tree, dithered so it never bands
+    q = Math.imul(q, 1664525) + 1013904223 | 0; const d = down * across[x], n = ((q >>> 16) / 65536 - .5) * 1.7;
+    B[k] = NIGHT[(5.5 + 7 * d + n) * 64 | 0]; B[k + 1] = NIGHT[(8.5 + 12 * d + n) * 64 | 0]; B[k + 2] = NIGHT[(18 + 27 * d + n) * 64 | 0];
+  } }
+  }
+  r = rng(77); stars = [];                                                       // only a few, and none of them on the tree; the same ones at every size
+  for (let i = 0; stars.length < 52 && i < 900; i++) { const x = r() * W, y = r() * H * .86, w = Math.abs(x - cx) / S; if (w < 3 && y > cy - 7.4 * S && y < cy + S || stars.some(q => Math.hypot(q.x - x, q.y - y) < W * .045)) continue; stars.push({ x, y, b: 260 + 1500 * Math.pow(r(), 3.4), p: r() * 1024, v: 18 + 40 * r(), k: tint(ICE, WARM, r() < .3 ? .8 : .1) }); }
+  haloTop = halo(Math.round(1.35 * S), r => Math.exp(-r * r * 9) * .55 + Math.exp(-r * 5) * .45); haloWide = halo(Math.round(1.1 * S), r => Math.exp(-r * r * 4));
+  words = []; const span = Math.min(W * (tall ? .84 : .40), 8.4 * S), u = span / 734, base = Math.min(H - 48 * u - 6, cy + (tall ? 1.95 : 1.42) * S + 60 * u);
+  for (const [word, x0] of [[MERRY, 0], [CHRISTMAS, 336]]) for (const st of word) {
+    const q = st.split(' ').map(s => s.split(',').map(Number)); let last = null;
+    for (let k = 0; k < q.length - 1; k++) for (let j = 0; j <= 12; j++) {       // Catmull-Rom between the given points, one light per pixel of length
+      const [a, b, c, d] = [q[k - 1] || q[k], q[k], q[k + 1], q[k + 2] || q[k + 1]], t = j / 12, p = [0, 1].map(m => .5 * (2 * b[m] + (c[m] - a[m]) * t + (2 * a[m] - 5 * b[m] + 4 * c[m] - d[m]) * t * t + (3 * b[m] - a[m] - 3 * c[m] + d[m]) * t * t * t));
+      const x = cx + (p[0] + x0 - 367) * u, y = base - p[1] * u; if (last && Math.hypot(x - last[0], y - last[1]) < .85) continue; last = [x, y]; words.push({ x, y, g: (x - cx) / span + .5 });
+    }
+  }
+  wrap(); if (card.open) layCard(); if (s.lit >= 0 && !old) glowInside(1); ground();
+}
+const kept = new Map(); let serial = 0;        // the finished night sky for the last two sizes, so changing between them is quick
+function glowInside(v) {                      // a faint green breath inside the tree; once the tree stands it is part of the background
+  const own = [L, mk]; if (v === 1) { L = B; mk = new Uint8Array(pm.length); const [X, Y] = place(0, TOPPER, 0); glow(X, Y + .5 * S, haloWide, 170, 104, 40); }
+  for (let j = 0; j < 11; j++) { const y = .35 + j * .42, w = crown(y) * .66, n = Math.ceil(w * 4.4) + 1; for (let i = 0; i < n; i++) { const [X, Y] = place(n > 1 ? lerp(-w, w, i / (n - 1)) : 0, y, 0), k = v * .17 * (1 - j * .05); glow(X, Y, haloWide, 26 * k, 118 * k, 86 * k); } }
+  [L, mk] = own;
+}
+function ground() {                           // the still part of the picture; both cores start over from it
+  const top = LUT.length - 1, at = v => LUT[v > top ? top : v | 0], key = W + 'x' + H, old = kept.get(key), id = old ? old.id : ++serial; BG = old ? old.BG : new Uint32Array(W * H); if (!old) for (let i = 0, k = 0; i < BG.length; i++, k += 3) BG[i] = 0xff000000 | at(B[k + 2]) << 16 | at(B[k + 1]) << 8 | at(B[k]);
+  if (!old) { kept.set(key, { B, BG, id }); if (kept.size > 2) kept.delete(kept.keys().next().value); }
+  px = BG.slice(); pm.fill(0); round++; queued = done = null; masks[0] = masks[1] = null; fresh = true; if (!L) { L = new Float32Array(W * H * 3); mk = new Uint8Array(pm.length); }
+  if (shop) { spare = [{ L: new Float32Array(W * H * 3), mk: new Uint8Array(pm.length) }]; shop.postMessage({ W, H, W8, LUT, round, id, ...(old ? {} : { B, BG }) }); }
+}
+function dot(x, y, r, g, b) {                 // one soft point, shared between four pixels so slow drift never jumps
+  const i = x | 0, j = y | 0; if (x < 0 || y < 0 || i >= W - 1 || j >= H - 1) return;
+  const a = x - i, c = y - j, e = (1 - a) * (1 - c), f = a * (1 - c), g2 = (1 - a) * c, h = a * c; let k = (j * W + i) * 3;
+  L[k] += r * e; L[k + 1] += g * e; L[k + 2] += b * e; L[k + 3] += r * f; L[k + 4] += g * f; L[k + 5] += b * f; k += W * 3;
+  L[k] += r * g2; L[k + 1] += g * g2; L[k + 2] += b * g2; L[k + 3] += r * h; L[k + 4] += g * h; L[k + 5] += b * h;
+  const m = j * W8 + (i >> 3), n = j * W8 + (i + 1 >> 3); mk[m] = 1; mk[n] = 1; mk[m + W8] = 1; mk[n + W8] = 1;
+}
+function rays(x, y, n, r, g, b) { for (let i = 1; i <= n; i++) { const e = (1 - i / (n + 1)) ** 2; for (const [a, c] of CROSS) dot(x + a * i, y + c * i, r * e, g * e, b * e); } }      // four fine rays
+const CROSS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+function glow(x, y, K, r, g, b) {
+  const n = K.n, w = 2 * n + 1, i0 = Math.round(x) - n, j0 = Math.round(y) - n, a = Math.max(0, -i0), z = Math.min(w, W - i0); if (z <= a) return;
+  for (let j = Math.max(0, -j0), e = Math.min(w, H - j0); j < e; j++) {
+    const row = j0 + j; let k = (row * W + i0 + a) * 3, q = j * w + a; for (let i = a; i < z; i++, k += 3) { const v = K.d[q++]; L[k] += r * v; L[k + 1] += g * v; L[k + 2] += b * v; }
+    for (let m = row * W8 + (i0 + a >> 3), e = row * W8 + (i0 + z - 1 >> 3); m <= e; m++) mk[m] = 1;
+  }
+}
+/* light to colour, only where there is light now or was a frame ago; returns the strips that changed */
+function convert(W, H, W8, L, B, BG, LUT, px, mk, pm, keep) {
+  const top = LUT.length - 1, n4 = new Uint32Array(mk.buffer), p4 = new Uint32Array(pm.buffer), w4 = W8 >> 2, strips = [];
+  for (let y = 0; y < H; y += 64) {
+    const y2 = Math.min(H, y + 64); let x0 = W, x1 = -1;
+    for (let j = y; j < y2; j++) for (let q = j * w4, c = 0; c < w4; q++, c++) {
+      if (!(n4[q] | p4[q])) continue;
+      for (let b = q * 4, x = c * 32; b < q * 4 + 4; b++, x += 8) {
+        if (!(mk[b] | pm[b]) || x >= W) continue; let i = j * W + x; const e = j * W + Math.min(W, x + 8);
+        if (keep !== null && keep[b]) { if (mk[b]) L.fill(0, i * 3, e * 3); mk[b] = 1; continue; } if (x < x0) x0 = x; if (x + 7 > x1) x1 = x + 7;
+        if (!mk[b]) { for (; i < e; i++) px[i] = BG[i]; continue; }
+        for (let k = i * 3; i < e; i++, k += 3) {
+          const lr = L[k], lg = L[k + 1], lb = L[k + 2]; if (lr === 0 && lg === 0 && lb === 0) { px[i] = BG[i]; continue; }
+          const r = B[k] + lr, g = B[k + 1] + lg, a = B[k + 2] + lb; L[k] = L[k + 1] = L[k + 2] = 0;
+          px[i] = 0xff000000 | LUT[a > top ? top : a | 0] << 16 | LUT[g > top ? top : g | 0] << 8 | LUT[r > top ? top : r | 0];
+        }
+      }
+    }
+    if (x1 >= 0) strips.push(x0, y, Math.min(W, x1 + 1) - x0, y2 - y);
+  }
+  pm.set(mk); mk.fill(0); return strips;
+}
+/* That conversion is nearly half the work of a frame, so a second processor core does it while this one draws the next frame.
+   The arrays are handed over and back, never copied. Without workers it simply happens here. */
+let done = null; const flush = () => { if (done) { put(done); done = null; } };      // shown at the start of the next frame, in step with the screen
+let shop = null, busy = false, round = 0, spare = [], queued = null;
+try {
+  shop = new Worker(URL.createObjectURL(new Blob([convert + ';let q,pm;const memo=new Map();onmessage=({data:d})=>{if(d.LUT){if(d.B){memo.set(d.id,[d.B,d.BG]);if(memo.size>2)memo.delete(memo.keys().next().value)}[d.B,d.BG]=memo.get(d.id);q=d;pm=new Uint8Array(d.W8*(d.H+1));return}const strips=d.round===q.round?convert(q.W,q.H,q.W8,d.L,q.B,q.BG,q.LUT,d.px,d.mk,pm,d.keep):[];postMessage({L:d.L,mk:d.mk,px:d.px,round:d.round,strips},[d.L.buffer,d.mk.buffer,d.px.buffer])}'], { type: 'text/javascript' })));
+  shop.onerror = () => { shop = null; busy = false; queued = null; resize(); };
+  shop.onmessage = ({ data: d }) => { busy = false; if (d.round === round) { px = d.px; done = d.strips; if (L) spare.push(d); else ({ L, mk } = d); } if (queued) { flush(); send(); } };
+} catch { /* no worker: one core does it all */ }
+function put(strips) {
+  if (fresh) { fresh = false; strips = [0, 0, W, H]; if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; } cv.style.width = W / per + 'px'; cv.style.height = H / per + 'px'; }      // a new size takes over together with its first finished frame, so nothing flashes
+  img = new ImageData(new Uint8ClampedArray(px.buffer), W, H); for (let i = 0; i < strips.length; i += 4) ctx.putImageData(img, 0, 0, ...strips.slice(i, i + 4)); }
+function send() { const { L, mk, keep } = queued; queued = null; busy = true; shop.postMessage({ L, mk, px, keep, round }, [L.buffer, mk.buffer, px.buffer]); }
+function present() {
+  const keep = held < 0 ? null : masks[held]; held = -1; if (!shop) return put(convert(W, H, W8, L, B, BG, LUT, px, mk, pm, keep));
+  queued = { L, mk, keep }; const next = spare.pop(); L = next?.L; mk = next?.mk; if (!busy) send();
+}
+
+/* ---------- Santa, his sleigh and five reindeer, out of little blocks ---------- */
+const M = {}, V = .056;
+/* the tree's own few colours, as light: rose cloth, gold wood and hide, ice-white fur; eyes stay dark */
+const lamp = (c, v) => c.map(q => q * v), LIGHT = { R: lamp(ROSE, 1150), D: lamp(ROSE, 420), G: lamp(GOLD, 1700), K: lamp(GOLD, 1250), w: lamp(ICE, 1300), k: [0, 0, 0], s: lamp([1, .66, .46], 1900), n: lamp(ROSE, 1700), p: lamp([1, .45, .42], 1100), B: lamp(GOLD, 420), t: lamp(GOLD, 300), b: lamp([1, .58, .22], 980), d: lamp([1, .52, .20], 760), c: lamp(WARM, 900), a: lamp(WARM, 1250), m: lamp(GREEN, 1300), r: lamp([1, .12, .16], 3200), L: lamp(GOLD, 3200), l: [0, 0, 0], o: [0, 0, 0], S: [0, 0, 0], W: [0, 0, 0], q: [0, 0, 0] };
+function blocks(_, dx, build) {
+  const m = new Map(), key = (x, y, z) => x + ',' + y + ',' + z, r = rng(5); let limb = 0;
+  const box = (x0, x1, y0, y1, z0, z1, c) => { for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) c ? m.set(key(x, y, z), [x, y, z, c, limb]) : m.delete(key(x, y, z)); };
+  const map = (rows, z0, z1, fn = c => c) => rows.forEach((row, j) => [...row].forEach((c, x) => { if (c !== '.' && (c = fn(c, x, rows.length - 1 - j))) box(x, x, rows.length - 1 - j, rows.length - 1 - j, z0, z1, c); }));
+  build({ box, map, part: n => limb = n, skin: (test, c) => { for (const q of m.values()) if (test(...q)) q[3] = c; } });
+  const out = [];
+  for (const [x, y, z, c, l] of m.values()) {
+    const n = [0, 0, 0]; let open = 0; for (const [a, b, d] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) { const q = m.get(key(x + a, y + b, z + d)); if (!q || q[4] !== l) { n[0] += a; n[1] += b; n[2] += d; open++; } }
+    if (!open) continue; const [cr, cg, cb] = LIGHT[c], j = .70 + .60 * r(), len = Math.hypot(...n), q = () => (r() - .5) * .55;
+    out.push([x + dx + q(), y + .5 + q(), z + q(), ...(len ? n.map(v => v / len) : [0, 1, 0]), cr * j, cg * j, cb * j, l, len && open < 5 ? 1 : 0, r() * 1024, 40 + 70 * r(), c === 'r' || c === 'L' ? 1 : 0]);
+  }
+  return out;
+}
+M.sleigh = blocks(1, -10, ({ box, map, part, skin }) => {
+  const SIDE = ['RR....................', 'RGR...................', 'RGGR................GG', 'RRGR...............GRG', 'RRRGR.............GRRG', 'RRRRGGGGGGGGGGGGGGGRRG', 'RRRRRRRRRRRRRRRRRRRRRG', '.RGwGRRRGwGRRRGwGRRRG.', '.RRGRRRRRGRRRRRGRRRRG.', '..GGGGGGGGGGGGGGGGGG..', '...K.....K.....K.....K', '...K.....K.....K....KK', 'KKKKKKKKKKKKKKKKKKKKK.'];
+  map(SIDE, -3, 3, (c, x, y) => y > 2 && (x <= 3 || x >= 17 || y <= 4) ? (y <= 4 ? 'D' : c === 'G' ? 'R' : c) : null);       // back, prow and floor
+  map(SIDE, -4, -4); map(SIDE, 4, 4); box(21, 21, 9, 9, -1, 1, 'L'); box(21, 21, 10, 10, -1, 1, 'G');                                // sides, and a lantern on the prow
+  for (let x = 2; x <= 9; x++) for (let y = 5; y <= 14; y++) for (let z = -3; z <= 3; z++) if (((x - 5.3) / 3.6) ** 2 + ((y - 9) / 4.6) ** 2 + (z / 3.4) ** 2 < 1) box(x, x, y, y, z, z, (x + y * 2 + z) % 7 ? 'B' : 't');
+  box(4, 6, 14, 14, -1, 1, 'G'); box(3, 7, 15, 15, -2, 2, 'B'); box(4, 6, 15, 15, -1, 1); box(3, 4, 15, 17, -2, 0, 'm'); box(3, 4, 15, 17, -1, -1, 'R'); box(6, 7, 15, 16, 0, 2, 'R'); box(6, 7, 15, 16, 1, 1, 'G'); box(5, 5, 16, 18, 1, 1, 'w'); box(5, 5, 17, 17, 1, 1, 'R'); box(4, 4, 18, 18, 1, 1, 'R');   // the sack and what sticks out of it
+  box(9, 14, 5, 11, -2, 2, 'R'); box(10, 15, 6, 9, -2, 2, 'R'); box(10, 13, 6, 10, -3, 3, 'R'); skin((x, y, z, c) => c === 'R' && y === 7 && x >= 9 && x <= 15 && Math.abs(z) < 4, 'k'); box(15, 15, 7, 7, -1, 1, 'G'); box(15, 15, 8, 9, 0, 0, 'w');
+  box(9, 14, 12, 17, -3, 3, 's'); box(9, 10, 12, 17, -3, 3, 'w'); box(11, 11, 15, 17, -3, 3, 'w'); box(9, 9, 12, 12, -3, 3);                                                                       // head, white hair
+  box(12, 15, 10, 13, -2, 2, 'w'); box(11, 14, 11, 13, -3, 3, 'w'); box(15, 15, 14, 14, -2, 2, 'w'); box(16, 16, 12, 13, -1, 1, 'w'); box(15, 16, 15, 15, 0, 0, 'n');                                // beard, moustache, nose
+  box(14, 14, 15, 16, -2, -2, 'k'); box(14, 14, 15, 16, 2, 2, 'k'); box(13, 13, 15, 16, -3, -3, 'k'); box(13, 13, 15, 16, 3, 3, 'k'); box(12, 12, 14, 14, -3, -3, 'p'); box(12, 12, 14, 14, 3, 3, 'p');
+  box(8, 15, 18, 18, -3, 3, 'w'); box(9, 14, 18, 18, -4, 4, 'w'); box(9, 14, 19, 20, -3, 3, 'R'); box(8, 13, 21, 21, -2, 2, 'R'); box(6, 11, 22, 22, -1, 1, 'R'); box(4, 7, 21, 22, -1, 1, 'R'); box(2, 4, 19, 21, -1, 1, 'w');   // hat and bobble
+  box(11, 13, 8, 10, 3, 4, 'R'); box(14, 16, 8, 9, 3, 4, 'R'); box(17, 17, 8, 9, 3, 4, 'w'); box(18, 19, 8, 9, 3, 4, 'm');                                                                        // the arm on the reins
+  part(5); box(11, 13, 9, 13, -5, -4, 'R'); box(11, 13, 14, 14, -5, -3, 'w'); box(11, 13, 15, 17, -5, -4, 'm'); box(14, 14, 15, 15, -5, -4, 'm');                                                 // the arm that waves
+});
+const deer = lead => blocks(1, -10, ({ box, part, skin }) => {
+  box(2, 11, 6, 10, -2, 2, 'b'); box(1, 1, 7, 10, -1, 1, 'b'); box(2, 11, 10, 10, -2, -2); box(2, 11, 10, 10, 2, 2); box(3, 10, 6, 6, -1, 1, 'c'); box(0, 0, 9, 10, 0, 0, 'c'); box(12, 12, 6, 9, -1, 1, 'c');
+  box(10, 13, 10, 11, -1, 1, 'b'); box(11, 14, 11, 13, -1, 1, 'b'); for (const [x, y, z] of [[4, 9, 2], [7, 8, 2], [3, 8, 2], [5, 10, 1], [8, 10, 1], [6, 9, 2]]) for (const k of [-z, z]) box(x, x, y, y, k, k, 'c');
+  box(5, 7, 11, 11, -1, 1, 'R'); box(5, 7, 10, 10, -2, -2, 'R'); box(5, 7, 10, 10, 2, 2, 'R'); box(5, 7, 9, 9, -2, -2, 'G'); box(5, 7, 9, 9, 2, 2, 'G'); box(6, 6, 6, 8, -2, -2, 'D'); box(6, 6, 6, 8, 2, 2, 'D');              // saddle cloth and girth
+  box(10, 14, 11, 11, -2, 2, 'R'); box(11, 13, 11, 11, -1, 1, 'b'); box(15, 15, 10, 10, 0, 0, 'G'); box(14, 14, 10, 10, -2, -2, 'G'); box(14, 14, 10, 10, 2, 2, 'G');                                                   // collar and bells
+  for (const [n, x] of [[1, 10], [3, 2]]) for (const k of [0, 1]) { part(n + k); const z = k ? 1 : -2; box(x, x + 1, 3, 5, z, z + 1, 'b'); box(x, x, 1, 2, z, z + 1, 'd'); box(x + 1, x + 1, 1, 2, z, z + 1, 'd'); box(x, x + 1, 0, 0, z, z + 1, 'k'); }
+  part(6); box(12, 16, 13, 17, -2, 2, 'b'); box(13, 15, 18, 18, -1, 1, 'b'); box(17, 19, 13, 15, -1, 1, 'c'); box(17, 17, 16, 16, -1, 1, 'b'); box(16, 16, 13, 13, -2, -2, 'c'); box(16, 16, 13, 13, 2, 2, 'c');
+  if (lead) { box(20, 20, 15, 15, -1, 1, 'r'); box(20, 20, 14, 16, 0, 0, 'r'); box(21, 21, 15, 15, 0, 0, 'r'); } else box(20, 20, 15, 15, -1, 1, 'k');
+  for (const k of [-1, 1]) { box(16, 16, 15, 16, 2 * k, 2 * k, 'k'); box(15, 15, 16, 16, 2 * k, 2 * k, 'w'); box(12, 12, 17, 17, 3 * k, 3 * k, 'b'); box(12, 12, 17, 17, 4 * k, 4 * k, 'p');
+    for (const [x, y, z] of [[13, 19, 1], [13, 20, 1], [12, 21, 2], [12, 22, 2], [11, 23, 3], [11, 24, 3], [14, 21, 2], [15, 22, 2], [15, 23, 3], [10, 22, 2], [9, 23, 3]]) box(x, x, y, y, z * k, z * k, 'a'); }
+});
+M.deer = deer(false); M.leader = deer(true);
+const TEAM = [[0, 0], [1.60, -1], [1.60, 1], [2.90, -1], [2.90, 1], [4.12, 0]];
+const flight = u => { const rx = tall ? 2.75 : 5.1, k = clamp((u + 1.5) / 1.9, 0, 1), e = (1 - k) * (1 - k); return [rx * Math.cos(u) + e * 8, 3.95 - .35 * Math.sin(u) + .32 * Math.sin(u * 1.7 + 1) + e * 4.5, 4.1 * Math.sin(u) - e * 6]; };
+function seat([ahead, side], i) {
+  const turn = (tall ? 3.4 : 4.6), u = s.u + ahead * (tall ? .74 : 1) / turn, p = flight(u), F = unit(add(flight(u + .02), p, -1)), out = unit(cross(F, [0, 1, 0])), D = unit(add(out, [0, 1, 0], -.15)), U = cross(D, F), v = V * (tall ? .74 : 1);
+  return { o: add(add(p, out, side * 5.6 * v), U, v * (i ? 1.1 * Math.sin(s.gal + i * 1.3) : .6 * Math.sin(s.t * 2.1))), F, U, D, v, i };
+}
+const HIP = [[0, 0], [.5, 6], [.5, 6], [-7.5, 6], [-7.5, 6], [2, 10], [2, 11]];
+const SEEN = new Float64Array(4 * 6000), WHOSE = [];
+function drawUnit(q) {
+  const { o, F, U, D, v, i } = q, rim = Math.round(3 * fine), subs = Math.max(1, Math.round(2.9 * fine - 1.6)); let nth = 0, count = 0; const list = i ? i === 5 ? M.leader : M.deer : M.sleigh, g = s.gal + i * 1.9, ang = [0, ...[0, .7, 3.4, 4.1].map(k => i ? .8 * Math.sin(g + k) : 0), s.arm, .07 * Math.sin(g * .5) - .05], C = ang.map(Math.cos), N = ang.map(Math.sin), seen = SEEN, whose = WHOSE, base = stamp * 64;
+  for (const p of list) {
+    let x = p[0], y = p[1], nx = p[3], ny = p[4]; const z = p[2], nz = p[5], l = p[9];
+    if (l) { const [hx, hy] = HIP[l], c = C[l], n = N[l], a = x - hx, b = y - hy; x = hx + a * c - b * n; y = hy + a * n + b * c; const e = nx; nx = e * c - ny * n; ny = e * n + ny * c; }
+    const wy = F[1] * nx + U[1] * ny + D[1] * nz, wz = F[2] * nx + U[2] * ny + D[2] * nz; if (p[10] && wy * sp + wz * cp < -.12) continue;
+    const X = o[0] + (F[0] * x + U[0] * y + D[0] * z) * v, Y = o[1] + (F[1] * x + U[1] * y + D[1] * z) * v, Q = o[2] + (F[2] * x + U[2] * y + D[2] * z) * v, wx = F[0] * nx + U[0] * ny + D[0] * nz;
+    const zp = Q * cp + Y * sp, f = S * FAR / (FAR - zp), size = v * f, w = Math.ceil(size + .3), x0 = Math.round(cx + X * f - size / 2), y0 = Math.round(cy - (Y * cp - Q * sp) * f - size / 2);
+    const hide = Q < 0 && Math.abs(X) < crown(Y) * .96 && Y < TIP ? .22 : 1, tw = GLINT[(p[11] + s.t * p[12]) & 1023], lit = hide * (.46 + .40 * Math.max(0, wy) + .34 * Math.max(0, wz)), m = lit * (.75 + 1.7 * tw), body = lit * .15 / Math.max(1, fine * fine * .8), depth = base + 32 + zp;
+    if (Q > 0 && nth++ % 3 === 0 && Math.abs(X) < crown(Y) + .4) for (let j = Math.max(0, y0 - rim); j < y0 + w + rim && j < H; j++) for (let k = j * W + Math.max(0, x0 - rim), e = j * W + Math.min(W, x0 + w + rim); k < e; k++) if (Z[k] < base) { L[k * 3] *= .64; L[k * 3 + 1] *= .64; L[k * 3 + 2] *= .64; }      // the tree dims softly around him as he passes in front
+    for (let j = Math.max(0, y0); j < y0 + w && j < H; j++) for (let k = j * W + Math.max(0, x0), e = j * W + Math.min(W, x0 + w); k < e; k++) if (depth > Z[k]) { Z[k] = depth; L[k * 3] = p[6] * body; L[k * 3 + 1] = p[7] * body; L[k * 3 + 2] = p[8] * body; mk[j * W8 + (k - j * W >> 3)] = 1; }      // a faint glow of his own colour, which also keeps the tree from shining through him
+    seen[count * 4] = cx + X * f; seen[count * 4 + 1] = cy - (Y * cp - Q * sp) * f; seen[count * 4 + 2] = depth; seen[count * 4 + 3] = m; whose[count++] = p;
+  }
+  for (let c = 0, n = 0; c < count; c++, n += 4) {                        // then only the points nobody stands in front of
+    const X = seen[n], Y = seen[n + 1], i = X | 0, j = Y | 0, m = seen[n + 3], p = whose[c]; if (i < 0 || j < 0 || i >= W || j >= H || seen[n + 2] < Z[j * W + i] - 1.6 * v) continue;
+    const g = Math.max(2, Math.round(v * S * 1.15)), z = seen[n + 2] - 4 * v, k = j * W + i, edge = i < g || j < g || i >= W - g || j >= H - g || Z[k - g] < z || Z[k + g] < z || Z[k - g * W] < z || Z[k + g * W] < z, e = m * (edge ? 2.3 : 1.45) * (.25 + .75 * gain);      // the outline shines, the inside only shimmers
+    const a = p[11] | 0, far2 = .42 * v * S, even = subs > 2, cx2 = even ? .6 * far2 : 0; dot(X + cx2 * SIN[a * 5 & 1023], Y + cx2 * SIN[a * 11 & 1023], p[6] * e, p[7] * e, p[8] * e); for (let c = 0; c < subs; c++) { const h = e * (subs > 1 ? .30 + .75 * GLINT[(a * (c + 3) + s.t * p[12] * 1.3) & 1023] : .42), u = a * (c * 6 + 7); dot(X + far2 * (even ? ((c & 1) - .5) * 1.15 + .62 * SIN[u & 1023] : SIN[u & 1023]), Y + far2 * (even ? ((c >> 1 & 1) - .5) * 1.15 + .62 * SIN[(u * 3 + a) & 1023] : SIN[(u * 3 + 256) & 1023]), p[6] * h, p[7] * h, p[8] * h); } if (p[13]) glow(X, Y, K4, p[6] * m * .5, p[7] * m * .5, p[8] * m * .5);
+  }
+}
+
+/* ---------- the song ---------- */
+/* We Wish You a Merry Christmas (traditional), on a music box computed note by note; no recording involved */
+const song = new Audio('music-box.wav'); song.loop = true; song.preload = 'auto'; let wantSong = true;
+function beat() {                             // the light swells on the first beat of every bar, wider the second time through
+  if (song.paused) return 0; const q = 60 / 138, t = song.currentTime - q, bar = 3 * q; return (t < 16 * bar ? .50 : .68) * (.30 + .70 * Math.exp(-((t / bar % 1 + 1) % 1) * 3.4));
+}
+function playSong() { if (wantSong && song.paused) { song.volume = 0; song.play().catch(() => { /* no file, or the browser wants another tap */ }); } }
+song.addEventListener('play', () => { songBtn.hidden = false; songBtn.setAttribute('aria-pressed', 'true'); });
+song.addEventListener('pause', () => songBtn.setAttribute('aria-pressed', 'false'));
+songBtn.addEventListener('click', () => { wantSong = song.paused; if (wantSong) playSong(); else song.pause(); });
+
+/* ---------- interaction ---------- */
+let started = false, drag = null;
+const s = { t: 0, P: 0, lit: -1, top: 0, hv: 0, rot: 0, w: .10, puff: 0, pv: 0, beat: 0, pen: 0, u: -1.5, fv: 0, gal: 0, boost: 0, hello: -99, arm: -1.75, av: 0, trail: [] };
+const place = (x, y, z) => { const f = S * FAR / (FAR - z * cp - y * sp); return [cx + x * f, cy - (y * cp - z * sp) * f]; };
+const spot = e => { const k = per; return [e.clientX * k, e.clientY * k]; };
+const onSanta = e => { if (s.lit < 0) return false; const [x, y] = spot(e), p = flight(s.u), q = place(p[0], p[1] + .55, p[2]); return Math.hypot(x - q[0], y - q[1]) < .95 * S; };
+cv.addEventListener('pointerdown', e => {
+  if (e.button) return; started = true; playSong(); try { cv.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+  drag = { x: e.clientX, x0: e.clientX, y0: e.clientY, at: performance.now(), v: 0, santa: onSanta(e), was: s.lit >= 0 };
+});
+cv.addEventListener('pointermove', e => {
+  if (!drag) { if (e.pointerType === 'mouse') cv.style.cursor = s.lit < 0 || onSanta(e) ? 'pointer' : 'grab'; return; }
+  const dx = (e.clientX - drag.x) * .0065, now = performance.now(); s.rot += dx; drag.v = lerp(drag.v, dx / Math.max(.004, (now - drag.at) / 1000), .35); drag.at = now; drag.x = e.clientX; cv.style.cursor = 'grabbing';
+});
+const release = e => {
+  playSong(); if (!drag) return;
+  if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 7) { if (drag.was) { if (drag.santa) { s.hello = s.t; s.boost = 1; } else s.pv += 2.6; } }
+  else if (performance.now() - drag.at < 90) s.w = clamp(drag.v, -7, 7);
+  drag = null; cv.style.cursor = 'grab';
+};
+cv.addEventListener('pointerup', release); cv.addEventListener('pointercancel', release); cv.addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('keydown', e => {
+  if (e.target.closest?.('button,dialog')) return;
+  if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); playSong(); if (!started) started = true; else if (s.lit >= 0 && !e.repeat) s.pv += 2.6; }
+  if (e.key === 'ArrowLeft') s.w -= .7; if (e.key === 'ArrowRight') s.w += .7;
+});
+addEventListener('resize', resize);
+
+/* ---------- time ---------- */
+function step(dt) {
+  s.t += dt * (calm ? .35 : 1); if (s.t > 6) started = true;                     // nobody touched it: it gathers by itself
+  if (started && s.P < 1) { s.P = calm ? 1 : Math.min(1, s.P + dt / 4.2); if (s.P === 1) { s.lit = s.t; glowInside(1); kept.clear(); ground(); s.hv = 3.2; document.body.dataset.state = 'lit'; giftBox.hidden = false; say(''); setTimeout(() => tell('点礼物，能放照片', 7000), 7500); } else if (s.P > .02) say(''); }
+  if (!drag) { s.w += ((calm ? 0 : .10) - s.w) * (1 - Math.exp(-dt * 1.5)); s.rot += s.w * dt; }
+  s.pv += (-46 * s.puff - 6.5 * s.pv) * dt; s.puff += s.pv * dt; s.beat += (beat() - s.beat) * Math.min(1, dt * 14); if (!song.paused && song.volume < .8) song.volume = Math.min(.8, song.volume + dt * .6);
+  for (const g of gifts) { g.v += (((g.want || (g.near ? .16 : 0)) - g.open) * 120 - g.v * 17) * dt; g.open = Math.max(0, g.open + g.v * dt); }
+  if (s.lit < 0) return;
+  s.hv += ((1 - s.top) * 40 - s.hv * 7) * dt; s.top += s.hv * dt;
+  if (s.t - s.lit > .8 && s.pen < 1) { s.pen = Math.min(1, s.pen + dt / 5.2); if (s.pen === 1) document.body.dataset.state = 'written'; }
+  if (calm || s.t - s.lit < 1.6) return;
+  s.fv += (.30 + .8 * s.boost - s.fv) * (1 - Math.exp(-dt * .9)); s.boost *= Math.exp(-dt * .8); s.u += s.fv * dt; s.gal += dt * (4 + 17 * s.fv);
+  if (s.u > .2 && Math.sin(s.u) > .25 && s.t - s.hello > 6) s.hello = s.t;        // he waves whenever he comes past the front
+  const h = s.t - s.hello, goal = h > 0 && h < 3.4 ? .85 + .34 * Math.sin(h * 8.2) : -1.75; s.av += ((goal - s.arm) * 90 - s.av * 17) * dt; s.arm += s.av * dt;
+  for (let n = 0; n < 3; n++) { const p = flight(s.u - .58 * (tall ? .74 : 1) / (tall ? 3.4 : 4.6) - s.fv * dt * n / 3); s.trail.push({ x: p[0] + bell() * .10, y: p[1] + .22 + bell() * .10, z: p[2] + bell() * .10, a: bell() * .22, b: bell() * .22, t: s.t, p: R() * 1024, m: .4 + .6 * R() }); }
+  if (s.t - s.trail[0].t > 3) s.trail = s.trail.filter(q => s.t - q.t < 2.8);
+}
+
+/* ---------- drawing ---------- */
+function draw() {
+  if (!L) return;
+  stamp = stamp % 4000 + 1; if (stamp === 1) Z.fill(0);
+  const t = s.t, C = Math.cos(s.rot), N = Math.sin(s.rot), G = s.P * 1.62 - .30, far = S * FAR, live = 1 + .30 * s.beat, dusk = .62 + .38 * ease(clamp(s.P * 1.3, 0, 1)), puff = s.puff;
+  for (const q of stars) { const v = q.b * (.35 + .9 * GLINT[(q.p + t * q.v) & 1023]) * (.6 + .4 * fine); dot(q.x, q.y, q.k[0] * v, q.k[1] * v, q.k[2] * v); if (q.b > 520) { glow(q.x, q.y, K4, q.k[0] * v * .8, q.k[1] * v * .8, q.k[2] * v * .8); rays(q.x, q.y, Math.round((q.b > 1000 ? 7 : 4) * fine), q.k[0] * v * .55, q.k[1] * v * .55, q.k[2] * v * .55); } }
+  const team = s.lit >= 0 && s.u > -1.5 ? TEAM.map(seat) : []; for (const q of team) if (q.o[2] < 0) drawUnit(q);
+
+  // the hem first, it lies behind and around everything
+  const open = ease(clamp(s.P * 1.9 - .1, 0, 1));
+  const turned = Math.atan2(N, C); if (open > 0) for (let i = 0; i < HEM; i++) {
+    const q = hem[i], g = (q.q + t * .011) % 1, l = g * 1024 | 0, m = g * 1024 - l, r = 1.70 + (3.45 + .60 * q.n) * (HEMR[l] + (HEMR[l + 1] - HEMR[l]) * m) * open, a = q.f + q.w * (1 + g * .7) + .34 * g + .02 * SIN[(q.p + t * q.v) & 1023], u = (a + turned) * 1303.7973, u0 = Math.floor(u), um = u - u0, ui = u0 & 8191, ca = ARC[ui + 2048] + (ARC[ui + 2049] - ARC[ui + 2048]) * um, sa = ARC[ui] + (ARC[ui + 1] - ARC[ui]) * um;
+    const x = r * ca, z = r * sa, y = HEMY[l] + (HEMY[l + 1] - HEMY[l]) * m + .08 * q.h * (1 - g) + .045 * SIN[(r * 170 - t * 46 + q.f * 330) & 1023], f = far / (FAR - z * cp - y * sp);
+    const v = q.b * open * live * gain * (.30 + .95 * GLINT[(q.p * 3 + t * q.v) & 1023]) * HEMV[l] * (.70 + .30 * sa); dot(cx + x * f, cy - (y * cp - z * sp) * f, q.k[0] * v, q.k[1] * v, q.k[2] * v);
+  }
+  if (s.P > .3 && s.P < 1 && stamp % 2) glowInside(Math.min(.999, ease(clamp(s.P * 1.4 - .42, 0, 1))));
+  // the body of the tree
+  const { r: br, y: by, c: bc, s: bs, p: bp, v: bv, a: ba, b: bb, o: bo, h: bh, q: bq, k: bk } = body, crisp = 1.12 * gain, arm = Math.round(2.4 * fine);
+  for (let i = 0; i < BODY; i++) {
+    const ph = bp[i] + t * bv[i], sway = SIN[ph & 1023]; let r = br[i] * (1 + ba[i] * sway + puff * (.10 + ba[i] * 9)), y = by[i] + .035 * SIN[(ph * .7 + 300) & 1023];
+    let x = r * (bc[i] * C - bs[i] * N), z = r * (bs[i] * C + bc[i] * N), k = G - bo[i], v = 1;
+    if (k < .36) { k = k <= 0 ? 0 : ease(k / .36); const j = i * 3, e = 1 - k, turn = e * 2.2, tc = Math.cos(turn), ts = Math.sin(turn), qx = bq[j] * tc - bq[j + 2] * ts + .25 * sway, qz = bq[j] * ts + bq[j + 2] * tc; x = qx * e + x * k; z = qz * e + z * k; y = (bq[j + 1] + .2 * SIN[(ph * .5) & 1023]) * e + y * k; v = .42 + .58 * k + 1.7 * k * e; r = Math.hypot(x, z) + .01; }
+    const f = far / (FAR - z * cp - y * sp), near = z / (r + .2), tw = GLINT[(ph * 1.6) & 1023], X = cx + x * f, Y = cy - (y * cp - z * sp) * f, j = i * 3; v *= bb[i] * live * dusk * crisp * (.32 + 1.05 * tw) * (.62 + .38 * near);
+    const cool = .80 + .20 * near, kr = bk[j] * v * cool, kg = bk[j + 1] * v * cool, kb = bk[j + 2] * v; dot(X, Y, kr, kg, kb);                                       // the far side is a little dimmer and bluer
+    if (bh[i] && near > -.2) { glow(X, Y, K2, kr * .45, kg * .45, kb * .45); if (tw > .45) { const e = (tw - .45) * .75; rays(X, Y, arm, kr * e, kg * e, kb * e); } }
+  }
+  // small lights hung on it
+  for (const q of charms) { const k = clamp((G - q.y / TIP * .62 - .3) * 5, 0, 1); if (!k) continue; const r = q.r * (1 + puff * .2), x = r * (q.c * C - q.s * N), z = r * (q.s * C + q.c * N), [X, Y] = place(x, q.y, z), v = k * live * (.45 + .85 * GLINT[(q.p + t * q.v) & 1023]) * (z > -.2 ? 1 : .28); glow(X, Y, K4, 2600 * v * q.k[0], 2600 * v * q.k[1], 2600 * v * q.k[2]); dot(X, Y, 1500 * v, 1300 * v, 1100 * v); }
+  // the ribbon of light: five turns, with brighter waves always climbing it
+  const head = clamp((s.P - .16) / .80, 0, 1);
+  if (head > 0) {
+    let hx = 0, hy = 0, hz = 0; const density = clamp(S / 72, .7, 1.25);         // as many points on a small screen as on a large one, so each is a little dimmer
+    for (let i = 0; i < ribbon.length; i++) {
+      const q = ribbon[i]; if (q.g > head) break; const r = q.r * (1 + puff * .16), x = r * (q.c * C + q.s * N), z = r * (-q.s * C + q.c * N), w = SIN[(q.g * 5200 - t * 120) & 1023], y = q.y + .018 * w, f = far / (FAR - z * cp - y * sp), X = cx + x * f, Y = cy - (y * cp - z * sp) * f;
+      const side = z / q.r, front = side > 0 ? .74 + .26 * side : .20 + .54 * (1 + side) * (1 + side), wave = GLINT[(q.g * 3072 - t * 190) & 1023], tip = Math.exp((q.g - head) * 26) * (s.P < 1 ? 2.2 : 0), v = 760 * front * live * (.58 + 1.0 * wave + tip) * density;
+      dot(X, Y, v, v * .74, v * .40); const e = q.w * f, tw = GLINT[(q.p + t * 60) & 1023];                      // a bright thread inside a band of gold dust, denser towards the middle
+      for (let c = 0, n = side > .1 ? 5 : side > -.3 ? 4 : 2; c < n; c++) { const o = c ? SIN[(q.p * (c * 2 + 1) + t * (5 + c * 3)) & 1023] * (c & 1 ? q.d : q.e) * 1.5 : .22 * w, h = v * (c ? .20 + .34 * GLINT[(q.p * (c + 2) + t * 70) & 1023] : .55); dot(X + (c & 1 ? 1.1 : -.9) * q.m * fine, Y + o * e, h, h * (.80 - .14 * Math.abs(o)), h * (.50 - .20 * Math.abs(o))); }
+      if (q.m > .985 && tw > .3 && side > -.3) rays(X, Y, Math.round(4 * fine), v * tw * .7, v * tw * .56, v * tw * .36);
+      if (i % 18 === 0) glow(X, Y, K9, v * 1.35, v * .84, v * .36); hx = X; hy = Y; hz = side;
+    }
+    if (s.P < 1) { const v = hz > -.1 ? 1 : .35; glow(hx, hy, K9, 9000 * v, 6600 * v, 3600 * v); glow(hx, hy, K4, 9000 * v, 8000 * v, 6000 * v); }
+    for (const p of spark) { const g = (p.g + t * p.s) % 1; if (g > head) continue; const q = ribbon[g * 3599 | 0], r = q.r + p.r * (1 + puff), x = r * (q.c * C + q.s * N), z = r * (-q.s * C + q.c * N), y = q.y + p.y + .05 * SIN[(p.p + t * 40) & 1023], [X, Y] = place(x, y, z), v = p.b * (z > 0 ? 1 : .34) * live * GLINT[(p.p + t * p.v) & 1023] * 1.5; dot(X, Y, v, v * .78, v * .48); if (p.big) glow(X, Y, K2, v * .9, v * .62, v * .32); }
+  }
+  for (const q of motes) { const y = (q.y + t * q.up) % 7.4, sw = .25 * SIN[(q.p + t * q.v) & 1023], x = q.r * (q.c * C - q.s * N) + sw, z = q.r * (q.s * C + q.c * N), [X, Y] = place(x, y, z), v = q.b * dusk * gain * (.15 + GLINT[(q.p * 2 + t * q.v * 1.7) & 1023]) * Math.min(1, y * 2, (7.4 - y) * 2); dot(X, Y, q.k[0] * v, q.k[1] * v, q.k[2] * v); }
+
+  drawGifts();
+  if (s.top > .01) {                          // the star: grows and glows like a slow breath
+    const breath = .5 - .5 * Math.cos((t - s.lit) * TAU / 3.4), size = .42 * S * s.top * (.90 + .17 * breath + .05 * s.beat), [X, Y] = place(0, TOPPER, 0), v = s.top * (.78 + .85 * breath + .30 * s.beat), sway = .42 * Math.sin(t * .55), c = Math.cos(sway), n = Math.sin(sway);
+    glow(X, Y, haloTop, 800 * v, 470 * v, 170 * v); const vg = v * gain;
+    for (let i = 2, m = Math.round(size * (2.1 + .7 * breath)); i <= m; i++) { const e = 900 * v * (1 - i / (m + 1)) ** 2.4; for (const [a, b] of [[i, 0], [-i, 0], [0, i], [0, -i]]) dot(X + a, Y + b, e, e * .74, e * .42); }                  // four fine rays, like the stars in the sky
+    for (const q of topDots) { const d = .035 * SIN[(q.p + t * q.v) & 1023], w = q.b * vg * (.45 + 1.0 * GLINT[(q.p * 3 + t * q.v * 1.6) & 1023]); dot(X + (q.x * c + q.z * n + d) * size, Y - (q.y + d) * size, q.k[0] * w, q.k[1] * w, q.k[2] * w); }
+    for (const q of topSparks) { const g = (q.g + t * q.s) % 1, w = q.b * vg * Math.min(1, g * 5) * (1 - g) * (.3 + GLINT[(q.p + t * 90) & 1023]); dot(X + (q.x * (1 + g) + .05 * SIN[(q.p + t * 60) & 1023]) * S, Y - (.12 + g * .75) * S, w, w * .74, w * .42); }
+  }
+  if (s.pen > 0) {                              // Merry Christmas, written in light; now and then a gleam runs through it
+    const n = s.pen * words.length | 0, sweep = (t - s.lit) * .16 % 1.7 - .3; for (let i = 0; i < n; i++) { const q = words[i], d = q.g - sweep, v = 1350 * (.45 + .55 * gain) * (.80 + 1.1 * Math.exp(-d * d * 260) + (s.pen < 1 ? 2.4 * Math.exp((i - n) * .03) : 0)); dot(q.x, q.y, v, v * .80, v * .54); const e = v * (.45 + .6 * GLINT[(i * 173 + t * 70) & 1023]), o = .8 * fine * SIN[(i * 389) & 1023]; dot(q.x + o * .6, q.y + o, e, e * .74, e * .44); if (i % Math.round(5 * fine) === 0) glow(q.x, q.y, K4, v * .62, v * .38, v * .17); }
+    if (n < words.length) glow(words[n].x, words[n].y, K9, 7000, 5200, 2900);
+  }
+  for (const q of s.trail) { const a = t - q.t, g = a / 3, [X, Y] = place(q.x + q.a * a, q.y + q.b * a - .16 * a * a, q.z), v = 1700 * gain * q.m * Math.pow(1 - g, 1.5) * (.25 + 1.6 * GLINT[(q.p + t * 420) & 1023]) * (q.z < 0 && Math.abs(q.x) < crown(q.y) ? .3 : 1); dot(X, Y, v, v * lerp(.80, .46, g), v * lerp(.50, .16, g)); }
+  for (const q of team) if (q.o[2] >= 0) drawUnit(q);
+  drawFlight(s.dt); present();
+}
+let last = 0, slow = 0, seen = 0, easy = 0, late = 0, bumps = 0, patience = 6;
+function loop(now) {
+  requestAnimationFrame(loop); flush(); const raw = now - last; if (!L || raw < (card.open && fly?.k > 1.4 ? 30 : 12)) return; last = now;                    // no point in more than about 60 a second
+  if (raw < 250 && !fly) { slow += raw; if (raw > 30) bumps++; if (++seen === 45) { late = slow / seen > 18.4 || bumps > 1 ? late + 1 : 0; bumps = 0; if (late > 1 && block === finest) { block++; easy = 0; patience *= 2; resize(); } else if (block > finest && slow / seen < 17.4 && ++easy > patience) { block--; resize(); } slow = seen = 0; } }      // too slow: pixels one step larger; back to fine ones once it has run smoothly for a while
+  step(s.dt = clamp(raw / 1000, .001, .05)); draw();
+}
+document.body.dataset.state = 'dark'; resize(); say('点一下，把它点亮'); requestAnimationFrame(t => { last = t - 16; loop(t); });
+</script>
+</body>
+</html>
