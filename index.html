@@ -11,7 +11,7 @@
 <link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png">
 <style>
 html,body{margin:0;height:100%;background:#060914;overflow:hidden}
-canvas{position:fixed;left:0;top:0;display:block;touch-action:none;cursor:pointer;outline:none;image-rendering:pixelated;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+canvas{position:fixed;left:0;top:0;width:100%;height:100%;display:block;touch-action:none;cursor:pointer;outline:none;image-rendering:pixelated;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 canvas:focus-visible{outline:2px solid #ffc27a;outline-offset:-6px}
 #hint{position:fixed;left:0;right:0;bottom:calc(24px + env(safe-area-inset-bottom));margin:0;padding:0 24px;text-align:center;pointer-events:none;color:#e8edfa;font:400 18px/1.5 KaiTi,"Kaiti SC",STKaiti,serif;letter-spacing:.08em;opacity:0;transition:opacity .7s}
 #hint.on{opacity:1}
@@ -214,9 +214,9 @@ card.addEventListener('keydown', e => { if (e.key === 'ArrowLeft') turn(-1); if 
 let gone = null; const back = document.getElementById('back');
 function offerBack(photo, i) { gone = { blob: photo.blob, i }; back.hidden = false; tell('照片拿出来了', 8000); clearTimeout(offerBack.t); offerBack.t = setTimeout(() => { back.hidden = true; gone = null; }, 8000); }
 back.onclick = async () => { const g = gone, i = !g ? -1 : photos[g.i] ? photos.findIndex(p => !p) : g.i; back.hidden = true; gone = null; clearTimeout(offerBack.t); if (i < 0) return g && tell('礼物都装满了，放不回去'); await unpack(i, g.blob); await keepPhoto(i, g.blob).then(() => tell('放回去了', 2500), () => tell('浏览器没让保存，关掉页面照片就没了')); };
-let into = 0;                                 // the gift the chosen photos go to; not the one on show, that may still be flying
-function choose(i) { into = i; pick.value = ''; pick.click(); }
-pick.addEventListener('change', () => { if (pick.files.length) fillGifts([...pick.files], into); });
+let into = 0, wasEmpty = true, batch = Promise.resolve();      // the gift the chosen photos go to; not the one on show, that may still be flying
+function choose(i) { into = i; wasEmpty = !photos[i]; pick.value = ''; pick.click(); }
+pick.addEventListener('change', () => { const files = [...pick.files], i = into, empty = wasEmpty; if (files.length) batch = batch.then(() => fillGifts(files, empty && photos[i] ? photos.findIndex(p => !p) : i)); });      // one batch after the other, so two of them never take the same gift
 function tapGift(i) { if (photos[i]) show(i); else choose(i); }
 function frameCard(p) { const n = Math.min((innerWidth * .9 - 24) / p.w, (innerHeight * .88 - 68) / p.h, 900 / p.w, 3), w = Math.max(1, Math.round(p.w * n)), h = Math.max(1, Math.round(p.h * n)); return { w, h, x: (innerWidth - w) / 2, y: (innerHeight - h - 68) / 2 + 12, room: Math.max(w, 236) }; }      // 236: the three buttons side by side
 function layCard() { const f = frameCard(photos[slot]); pic.width = f.w; pic.height = f.h; card.style.width = f.room + 'px'; card.style.left = (innerWidth - f.room) / 2 - 12 + 'px'; card.style.top = f.y - 12 + 'px'; }
@@ -246,7 +246,7 @@ function halo(n, f) { const d = new Float32Array((2 * n + 1) ** 2); for (let y =
 
 function resize() {
   const dev = devicePixelRatio || 1, dw = innerWidth * dev, dh = innerHeight * dev;
-  if (!block) { block = Math.max(1, Math.round(dev * .6)); while (dw * dh / block / block > 2.4e6) block++; finest = block; } tall = dw / dh < .8;
+  let want = Math.max(1, Math.round(dev * .6)); while (dw * dh / want / want > 2.4e6) want++; if (want !== finest) { block = finest ? want + block - finest : want; finest = want; } tall = dw / dh < .8;
   W = Math.max(64, Math.ceil(dw / block)); H = Math.max(64, Math.ceil(dh / block)); per = dev / block;
   L = new Float32Array(W * H * 3); const old = kept.get(W + 'x' + H); B = old ? old.B : new Float32Array(W * H * 3); Z = new Float32Array(W * H); 
   W8 = (W >> 3) + 4 & ~3; mk = new Uint8Array(W8 * (H + 1)); pm = new Uint8Array(W8 * (H + 1)); stamp = 0;                                   // which runs of eight pixels hold light, this frame and the last
@@ -278,6 +278,11 @@ function glowInside(v) {                      // a faint green breath inside the
   const own = [L, mk]; if (v === 1) { L = B; mk = new Uint8Array(pm.length); const [X, Y] = place(0, TOPPER, 0); glow(X, Y + .5 * S, haloWide, 170, 104, 40); }
   for (let j = 0; j < 11; j++) { const y = .35 + j * .42, w = crown(y) * .66, n = Math.ceil(w * 4.4) + 1; for (let i = 0; i < n; i++) { const [X, Y] = place(n > 1 ? lerp(-w, w, i / (n - 1)) : 0, y, 0), k = v * .17 * (1 - j * .05); glow(X, Y, haloWide, 26 * k, 118 * k, 86 * k); } }
   [L, mk] = own;
+}
+let inner = null;                             // that breath, worked out once per size and then only added while the tree gathers
+function breathe(v) {
+  if (!inner || inner.W !== W || inner.H !== H) { const own = [L, mk]; L = new Float32Array(W * H * 3); mk = new Uint8Array(pm.length); glowInside(.9999); let x0 = W, x1 = 0, y0 = H, y1 = 0; for (let j = 0; j < H; j++) for (let b = 0; b < W8; b++) if (mk[j * W8 + b]) { if (b * 8 < x0) x0 = b * 8; if (b * 8 + 8 > x1) x1 = b * 8 + 8; if (j < y0) y0 = j; y1 = j + 1; } x1 = Math.min(x1, W); const w = x1 - x0, d = new Float32Array(w * (y1 - y0)); for (let j = y0, q = 0; j < y1; j++) for (let i = x0; i < x1; i++) d[q++] = L[(j * W + i) * 3 + 1]; [L, mk] = own; inner = { W, H, x0, x1, y0, y1, d }; }
+  const { x0, x1, y0, y1, d } = inner; for (let j = y0, q = 0; j < y1; j++) { for (let i = x0, k = (j * W + x0) * 3; i < x1; i++, k += 3) { const g = d[q++] * v; L[k] += g * .2203; L[k + 1] += g; L[k + 2] += g * .7288; } mk.fill(1, j * W8 + (x0 >> 3), j * W8 + (x1 - 1 >> 3) + 1); }
 }
 function ground() {                           // the still part of the picture; both cores start over from it
   const top = LUT.length - 1, at = v => LUT[v > top ? top : v | 0], key = W + 'x' + H, old = kept.get(key), id = old ? old.id : ++serial; BG = old ? old.BG : new Uint32Array(W * H); if (!old) for (let i = 0, k = 0; i < BG.length; i++, k += 3) BG[i] = 0xff000000 | at(B[k + 2]) << 16 | at(B[k + 1]) << 8 | at(B[k]);
@@ -432,14 +437,16 @@ const place = (x, y, z) => { const f = S * FAR / (FAR - z * cp - y * sp); return
 const spot = e => { const k = per; return [e.clientX * k, e.clientY * k]; };
 const onSanta = e => { if (s.lit < 0) return false; const [x, y] = spot(e), p = flight(s.u), q = place(p[0], p[1] + .55, p[2]); return Math.hypot(x - q[0], y - q[1]) < .95 * S; };
 cv.addEventListener('pointerdown', e => {
-  if (e.button) return; started = true; playSong(); try { cv.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+  if (e.button || !e.isPrimary) return; started = true; playSong(); try { cv.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
   drag = { x: e.clientX, x0: e.clientX, y0: e.clientY, at: performance.now(), v: 0, santa: onSanta(e), was: s.lit >= 0 };
 });
 cv.addEventListener('pointermove', e => {
+  if (!e.isPrimary) return;
   if (!drag) { if (e.pointerType === 'mouse') cv.style.cursor = s.lit < 0 || onSanta(e) ? 'pointer' : 'grab'; return; }
   const dx = (e.clientX - drag.x) * .0065, now = performance.now(); s.rot += dx; drag.v = lerp(drag.v, dx / Math.max(.004, (now - drag.at) / 1000), .35); drag.at = now; drag.x = e.clientX; cv.style.cursor = 'grabbing';
 });
 const release = e => {
+  if (!e.isPrimary) return;
   playSong(); if (!drag) return;
   if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 7) { if (drag.was) { if (drag.santa) { s.hello = s.t; s.boost = 1; } else s.pv += 2.6; } }
   else if (performance.now() - drag.at < 90) s.w = clamp(drag.v, -7, 7);
@@ -456,7 +463,7 @@ addEventListener('resize', resize);
 /* ---------- time ---------- */
 function step(dt) {
   s.t += dt * (calm ? .35 : 1); if (s.t > 6) started = true;                     // nobody touched it: it gathers by itself
-  if (started && s.P < 1) { s.P = calm ? 1 : Math.min(1, s.P + dt / 4.2); if (s.P === 1) { s.lit = s.t; glowInside(1); kept.clear(); ground(); s.hv = 3.2; document.body.dataset.state = 'lit'; giftBox.hidden = false; say(''); setTimeout(() => tell('点礼物，能放照片', 7000), 7500); } else if (s.P > .02) say(''); }
+  if (started && s.P < 1) { s.P = calm ? 1 : Math.min(1, s.P + dt / 4.2); if (s.P === 1) { s.lit = s.t; inner = null; glowInside(1); kept.clear(); ground(); s.hv = 3.2; document.body.dataset.state = 'lit'; giftBox.hidden = false; say(''); setTimeout(() => { if (!photos.some(Boolean) && !hint.classList.contains('on')) tell('点礼物，能放照片', 7000); }, 7500); } else if (s.P > .02) say(''); }
   if (!drag) { s.w += ((calm ? 0 : .10) - s.w) * (1 - Math.exp(-dt * 1.5)); s.rot += s.w * dt; }
   s.pv += (-46 * s.puff - 6.5 * s.pv) * dt; s.puff += s.pv * dt; s.beat += (beat() - s.beat) * Math.min(1, dt * 14); if (!song.paused && song.volume < .8) song.volume = Math.min(.8, song.volume + dt * .6);
   for (const g of gifts) { g.v += (((g.want || (g.near ? .16 : 0)) - g.open) * 120 - g.v * 17) * dt; g.open = Math.max(0, g.open + g.v * dt); }
@@ -488,7 +495,7 @@ function draw() {
     const x = r * ca, z = r * sa, y = HEMY[l] + (HEMY[l + 1] - HEMY[l]) * m + .08 * q.h * (1 - g) + .045 * SIN[(r * 170 - t * 46 + q.f * 330) & 1023], f = far / (FAR - z * cp - y * sp);
     const v = q.b * open * live * gain * (.30 + .95 * GLINT[(q.p * 3 + t * q.v) & 1023]) * HEMV[l] * (.70 + .30 * sa); dot(cx + x * f, cy - (y * cp - z * sp) * f, q.k[0] * v, q.k[1] * v, q.k[2] * v);
   }
-  if (s.P > .3 && s.P < 1 && stamp % 2) glowInside(Math.min(.999, ease(clamp(s.P * 1.4 - .42, 0, 1))));
+  if (s.P > .3 && s.P < 1) breathe(ease(clamp(s.P * 1.4 - .42, 0, 1)));
   // the body of the tree
   const { r: br, y: by, c: bc, s: bs, p: bp, v: bv, a: ba, b: bb, o: bo, h: bh, q: bq, k: bk } = body, crisp = 1.12 * gain * (1.5 - .5 * thin), arm = Math.round(2.4 * fine);
   for (let i = 0, m0 = BODY * thin; i < m0; i++) {
@@ -537,8 +544,8 @@ function draw() {
 let last = 0, slow = 0, seen = 0, easy = 0, late = 0, bumps = 0, patience = 6, share = 1;        // share: how much of the dust is drawn; less than all of it only where even larger pixels are not enough
 function loop(now) {
   requestAnimationFrame(loop); flush(); const raw = now - last; if (!L || raw < (card.open && fly?.k > 2 ? 80 : 12)) return; last = now;                    // about 60 a second at most, a dozen behind an open photo
-  if (raw < 250 && !fly) { slow += raw; if (raw > 30) bumps++; if (++seen === 45 || slow > 1000) { late = slow / seen > 18.4 || bumps > 1 ? late + 1 : 0; bumps = 0; if (late > 1 && block === finest) { block++; easy = 0; patience *= 2; resize(); } else if (late > 1 && slow / seen > 24 && share > .4) { share *= .6; late = easy = 0; } else if ((share < 1 || block > finest) && slow / seen < 17.4 && ++easy > patience) { easy = 0; if (share < 1) share = share > .5 ? 1 : .6; else { block--; resize(); } } slow = seen = 0; } }      // too slow: pixels one step larger; back to fine ones once it has run smoothly for a while
-  s.dt = clamp(raw / 1000, .001, .25); for (let rest = s.dt; rest > 1e-6; rest -= .04) step(Math.min(rest, .04)); draw();      // on a slow phone several short steps per picture, so nothing takes longer than it should
+  if (raw < 1500 && !fly) { slow += raw; if (raw > 30) bumps++; if (++seen === 45 || slow > 1000) { late = slow / seen > 18.4 || bumps > 1 ? late + 1 : 0; bumps = 0; if (late > 1 && block === finest) { block++; easy = 0; patience *= 2; resize(); } else if (late > 1 && slow / seen > 24 && share > .4) { share *= .6; late = easy = 0; } else if ((share < 1 || block > finest) && slow / seen < 17.4 && ++easy > patience) { easy = 0; if (share < 1) share = share > .5 ? 1 : .6; else { block--; resize(); } } slow = seen = 0; } }      // too slow: pixels one step larger; back to fine ones once it has run smoothly for a while
+  s.dt = clamp(raw / 1000, .001, .5); for (let rest = s.dt; rest > 1e-6; rest -= .04) step(Math.min(rest, .04)); draw();      // on a slow phone several short steps per picture, so nothing takes longer than it should
 }
 document.body.dataset.state = 'dark'; resize(); say('点一下，把它点亮'); requestAnimationFrame(t => { last = t - 16; loop(t); });
 </script>
