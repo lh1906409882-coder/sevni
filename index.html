@@ -28,7 +28,7 @@ button:focus-visible{outline:2px solid #ffc27a;outline-offset:2px}
 dialog{position:fixed;margin:0;padding:12px 12px 0;border:0;border-radius:4px;background:#f6f3ee;color:#2a3147;font:400 17px/1 KaiTi,"Kaiti SC",STKaiti,serif;opacity:1;transition:opacity .28s;max-width:none;max-height:none;overflow:hidden}
 @starting-style{dialog[open]{opacity:0}}
 dialog::backdrop{background:rgba(4,6,14,.55)}
-dialog img{display:block;background:#dfe3ea}
+dialog img{display:block;margin:0 auto;background:#dfe3ea}
 dialog p{display:flex;justify-content:space-between;align-items:center;margin:0;height:56px}
 dialog button{height:44px;padding:0 12px;background:none;color:inherit;letter-spacing:.06em;border-radius:6px}
 dialog button:hover{background:#e6e1d8}
@@ -189,34 +189,37 @@ async function fillGifts(files, first) {      // the first photo goes where you 
     const i = shown ? photos.findIndex(p => !p) : first; if (i < 0) { spare++; continue; }
     try { const blob = await shrink(file); await unpack(i, blob); if (!shown) { shown = true; show(first); } await keepPhoto(i, blob).then(() => remind ??= true, () => lost = true); } catch { broken++; }
   }
+  if (broken && !shown) hide();              // so the message below can be seen
   const said = [broken && `${broken} 张打不开，换成 JPG 或 PNG 再试`, spare && `礼物装满了，还有 ${spare} 张没放`, lost && '浏览器没让保存，关掉页面照片就没了'].filter(Boolean).join('；'); if (said) tell(said, 8000);
 }
 let remind = null;                            // once per visit, after the first photo is put back: these copies are not a backup
 function turn(way) {                          // the next photo along, without putting this one away first
   if (!card.open || fly?.way !== 1) return; let j = slot; do j = (j + way + photos.length) % photos.length; while (!photos[j]); if (j === slot) return;
-  gifts[slot].want = 0; gifts[j].want = 1; slot = j; fly = { i: j, k: 2, way: 1 }; pic.src = photos[j].url; layCard(); pic.classList.remove('turn'); void pic.offsetWidth; pic.classList.add('turn');
+  swapTo(j);
 }
+function swapTo(j) { if (fly) gifts[fly.i].want = 0; gifts[slot].want = 0; gifts[j].want = 1; slot = j; fly = { i: j, k: 2, way: 1 }; pic.src = photos[j].url; layCard(); pic.classList.remove('turn'); void pic.offsetWidth; pic.classList.add('turn'); }      // the open frame shows another photo
 document.getElementById('prev').onclick = () => turn(-1); document.getElementById('next').onclick = () => turn(1);
 card.addEventListener('keydown', e => { if (e.key === 'ArrowLeft') turn(-1); if (e.key === 'ArrowRight') turn(1); });
 { let from = null; pic.addEventListener('pointerdown', e => { from = e.clientX; try { pic.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ } }); pic.addEventListener('pointerup', e => { const d = from === null ? 0 : e.clientX - from; from = null; if (Math.abs(d) > 40) turn(d < 0 ? 1 : -1); }); pic.addEventListener('pointercancel', () => from = null); }
 let gone = null; const back = document.getElementById('back');
 function offerBack(photo, i) { gone = { blob: photo.blob, i }; back.hidden = false; tell('照片拿出来了', 8000); clearTimeout(offerBack.t); offerBack.t = setTimeout(() => { back.hidden = true; gone = null; }, 8000); }
 back.onclick = async () => { const g = gone, i = !g ? -1 : photos[g.i] ? photos.findIndex(p => !p) : g.i; back.hidden = true; gone = null; clearTimeout(offerBack.t); if (i < 0) return g && tell('礼物都装满了，放不回去'); await unpack(i, g.blob); await keepPhoto(i, g.blob).then(() => tell('放回去了', 2500), () => tell('浏览器没让保存，关掉页面照片就没了')); };
-function choose(i) { slot = i; pick.value = ''; pick.click(); }
-pick.addEventListener('change', () => { if (pick.files.length) fillGifts([...pick.files], slot); });
+let into = 0;                                 // the gift the chosen photos go to; not the one on show, that may still be flying
+function choose(i) { into = i; pick.value = ''; pick.click(); }
+pick.addEventListener('change', () => { if (pick.files.length) fillGifts([...pick.files], into); });
 function tapGift(i) { if (photos[i]) show(i); else choose(i); }
-function frameCard(p) { const n = Math.min((innerWidth * .9 - 24) / p.w, (innerHeight * .88 - 68) / p.h, 900 / p.w, 3), w = Math.max(210, Math.round(p.w * n)), h = Math.round(p.h * n * w / Math.max(1, Math.round(p.w * n))); return { w, h, x: (innerWidth - w) / 2, y: (innerHeight - h - 68) / 2 + 12 }; }
-function layCard() { const f = frameCard(photos[slot]); pic.width = f.w; pic.height = f.h; card.style.left = f.x - 12 + 'px'; card.style.top = f.y - 12 + 'px'; }
-function show(i) { if (fly && fly.i !== i) gifts[fly.i].want = 0; slot = i; gifts[i].want = 1; pic.src = photos[i].url; fly = { i, k: 0, way: 1 }; if (calm) fly.k = .999; }
+function frameCard(p) { const n = Math.min((innerWidth * .9 - 24) / p.w, (innerHeight * .88 - 68) / p.h, 900 / p.w, 3), w = Math.max(1, Math.round(p.w * n)), h = Math.max(1, Math.round(p.h * n)); return { w, h, x: (innerWidth - w) / 2, y: (innerHeight - h - 68) / 2 + 12, room: Math.max(w, 236) }; }      // 236: the three buttons side by side
+function layCard() { const f = frameCard(photos[slot]); pic.width = f.w; pic.height = f.h; card.style.width = f.room + 'px'; card.style.left = (innerWidth - f.room) / 2 - 12 + 'px'; card.style.top = f.y - 12 + 'px'; }
+function show(i) { if (card.open) return swapTo(i); if (fly && fly.i !== i) gifts[fly.i].want = 0; slot = i; gifts[i].want = 1; pic.src = photos[i].url; fly = { i, k: 0, way: 1 }; if (calm) fly.k = .999; }
 function hide() { if (card.open) card.close(); }
 card.addEventListener('close', () => { if (fly) { fly.way = -1; fly.k = Math.min(1, fly.k); } gifts[slot].button.focus({ preventScroll: true }); gifts[slot].near = false; if (remind) { remind = false; tell('照片只存在本机，原图别删', 6000); } });
 card.addEventListener('click', e => { if (e.target === card) { const r = card.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) hide(); } });
-document.getElementById('shut').onclick = hide; document.getElementById('swap').onclick = () => { const i = slot; hide(); choose(i); };
+document.getElementById('shut').onclick = hide; document.getElementById('swap').onclick = () => choose(slot);
 document.getElementById('take').onclick = () => { const i = slot; const was = photos[i]; hide(); URL.revokeObjectURL(was.url); fly = null; gifts[i].want = 0; photos[i] = null; label(i); arrows(); setTimeout(() => offerBack(was, i), 60); store('readwrite', o => o.delete(i)).catch(() => tell('没拿干净，下次打开可能还在')); };
 gifts.forEach((_, i) => { label(i); store('readonly', o => o.get(i)).then(b => b && !photos[i] ? unpack(i, b instanceof Blob ? b : new Blob([b], { type: 'image/jpeg' })) : 0).catch(() => { /* nothing saved yet */ }); });
 function drawFlight(dt) {                     // the photo leaves the box as points of light and settles into place
   if (!fly) return; const p = photos[fly.i], g = gifts[fly.i]; fly.k += fly.way * dt / (fly.way > 0 ? .85 : .5);
-  if (fly.way > 0 && fly.k >= 1 && !card.open) { layCard(); card.showModal(); } if (fly.way < 0 && fly.k <= 0) { fly = null; g.want = 0; return; } if (fly.k > 1.4) return;
+  if (fly.way > 0 && fly.k >= 1 && !card.open) { slot = fly.i; layCard(); card.showModal(); } if (fly.way < 0 && fly.k <= 0) { fly = null; g.want = 0; return; } if (fly.k > 1.4) return;
   const f = frameCard(p), u = per, { cols, rows, px: c } = p;
   for (let j = 0, m = 0; j < rows; j++) for (let i = 0; i < cols; i++, m += 4) {
     const seed = (i * 37 + j * 91) % 97 / 97, e = ease(clamp(fly.k * 1.35 - seed * .35, 0, 1)); if (e <= 0) continue; const tx = (f.x + (i + .5) / cols * f.w) * u, ty = (f.y + (j + .5) / rows * f.h) * u, w = Math.sin(e * Math.PI), v = 3.1 * (.45 + .55 * e) + 3 * w * seed;
@@ -381,7 +384,7 @@ function seat([ahead, side], i) {
 const HIP = [[0, 0], [.5, 6], [.5, 6], [-7.5, 6], [-7.5, 6], [2, 10], [2, 11]];
 const SEEN = new Float64Array(4 * 6000), WHOSE = [];
 function drawUnit(q) {
-  const { o, F, U, D, v, i } = q, rim = Math.round(3 * fine), subs = Math.max(1, Math.round(2.9 * fine - 1.6)); let nth = 0, count = 0; const list = i ? i === 5 ? M.leader : M.deer : M.sleigh, g = s.gal + i * 1.9, ang = [0, ...[0, .7, 3.4, 4.1].map(k => i ? .8 * Math.sin(g + k) : 0), s.arm, .07 * Math.sin(g * .5) - .05], C = ang.map(Math.cos), N = ang.map(Math.sin), seen = SEEN, whose = WHOSE, base = stamp * 64;
+  const { o, F, U, D, v, i } = q, rim = Math.round(3 * fine), subs = thin < .8 ? 1 : Math.max(1, Math.round(2.9 * fine - 1.6)); let nth = 0, count = 0; const list = i ? i === 5 ? M.leader : M.deer : M.sleigh, g = s.gal + i * 1.9, ang = [0, ...[0, .7, 3.4, 4.1].map(k => i ? .8 * Math.sin(g + k) : 0), s.arm, .07 * Math.sin(g * .5) - .05], C = ang.map(Math.cos), N = ang.map(Math.sin), seen = SEEN, whose = WHOSE, base = stamp * 64;
   for (const p of list) {
     let x = p[0], y = p[1], nx = p[3], ny = p[4]; const z = p[2], nz = p[5], l = p[9];
     if (l) { const [hx, hy] = HIP[l], c = C[l], n = N[l], a = x - hx, b = y - hy; x = hx + a * c - b * n; y = hy + a * n + b * c; const e = nx; nx = e * c - ny * n; ny = e * n + ny * c; }
@@ -459,24 +462,25 @@ function step(dt) {
 }
 
 /* ---------- drawing ---------- */
+let thin = 1;                                 // share, changing slowly so nothing pops
 function draw() {
   if (!L) return;
-  stamp = stamp % 4000 + 1; if (stamp === 1) Z.fill(0);
+  thin += (share - thin) * .04; if (Math.abs(share - thin) < .01) thin = share; stamp = stamp % 4000 + 1; if (stamp === 1) Z.fill(0);
   const t = s.t, C = Math.cos(s.rot), N = Math.sin(s.rot), G = s.P * 1.62 - .30, far = S * FAR, live = 1 + .30 * s.beat, dusk = .62 + .38 * ease(clamp(s.P * 1.3, 0, 1)), puff = s.puff;
   for (const q of stars) { const v = q.b * (.35 + .9 * GLINT[(q.p + t * q.v) & 1023]) * (.6 + .4 * fine); dot(q.x, q.y, q.k[0] * v, q.k[1] * v, q.k[2] * v); if (q.b > 520) { glow(q.x, q.y, K4, q.k[0] * v * .8, q.k[1] * v * .8, q.k[2] * v * .8); rays(q.x, q.y, Math.round((q.b > 1000 ? 7 : 4) * fine), q.k[0] * v * .55, q.k[1] * v * .55, q.k[2] * v * .55); } }
   const team = s.lit >= 0 && s.u > -1.5 ? TEAM.map(seat) : []; for (const q of team) if (q.o[2] < 0) drawUnit(q);
 
   // the hem first, it lies behind and around everything
   const open = ease(clamp(s.P * 1.9 - .1, 0, 1));
-  const turned = Math.atan2(N, C); if (open > 0) for (let i = 0; i < HEM; i++) {
+  const turned = Math.atan2(N, C); if (open > 0) for (let i = 0, m0 = HEM * thin; i < m0; i++) {
     const q = hem[i], g = (q.q + t * .011) % 1, l = g * 1024 | 0, m = g * 1024 - l, r = 1.70 + (3.45 + .60 * q.n) * (HEMR[l] + (HEMR[l + 1] - HEMR[l]) * m) * open, a = q.f + q.w * (1 + g * .7) + .34 * g + .02 * SIN[(q.p + t * q.v) & 1023], u = (a + turned) * 1303.7973, u0 = Math.floor(u), um = u - u0, ui = u0 & 8191, ca = ARC[ui + 2048] + (ARC[ui + 2049] - ARC[ui + 2048]) * um, sa = ARC[ui] + (ARC[ui + 1] - ARC[ui]) * um;
     const x = r * ca, z = r * sa, y = HEMY[l] + (HEMY[l + 1] - HEMY[l]) * m + .08 * q.h * (1 - g) + .045 * SIN[(r * 170 - t * 46 + q.f * 330) & 1023], f = far / (FAR - z * cp - y * sp);
     const v = q.b * open * live * gain * (.30 + .95 * GLINT[(q.p * 3 + t * q.v) & 1023]) * HEMV[l] * (.70 + .30 * sa); dot(cx + x * f, cy - (y * cp - z * sp) * f, q.k[0] * v, q.k[1] * v, q.k[2] * v);
   }
   if (s.P > .3 && s.P < 1 && stamp % 2) glowInside(Math.min(.999, ease(clamp(s.P * 1.4 - .42, 0, 1))));
   // the body of the tree
-  const { r: br, y: by, c: bc, s: bs, p: bp, v: bv, a: ba, b: bb, o: bo, h: bh, q: bq, k: bk } = body, crisp = 1.12 * gain, arm = Math.round(2.4 * fine);
-  for (let i = 0; i < BODY; i++) {
+  const { r: br, y: by, c: bc, s: bs, p: bp, v: bv, a: ba, b: bb, o: bo, h: bh, q: bq, k: bk } = body, crisp = 1.12 * gain * (1.5 - .5 * thin), arm = Math.round(2.4 * fine);
+  for (let i = 0, m0 = BODY * thin; i < m0; i++) {
     const ph = bp[i] + t * bv[i], sway = SIN[ph & 1023]; let r = br[i] * (1 + ba[i] * sway + puff * (.10 + ba[i] * 9)), y = by[i] + .035 * SIN[(ph * .7 + 300) & 1023];
     let x = r * (bc[i] * C - bs[i] * N), z = r * (bs[i] * C + bc[i] * N), k = G - bo[i], v = 1;
     if (k < .36) { k = k <= 0 ? 0 : ease(k / .36); const j = i * 3, e = 1 - k, turn = e * 2.2, tc = Math.cos(turn), ts = Math.sin(turn), qx = bq[j] * tc - bq[j + 2] * ts + .25 * sway, qz = bq[j] * ts + bq[j + 2] * tc; x = qx * e + x * k; z = qz * e + z * k; y = (bq[j + 1] + .2 * SIN[(ph * .5) & 1023]) * e + y * k; v = .42 + .58 * k + 1.7 * k * e; r = Math.hypot(x, z) + .01; }
@@ -494,7 +498,7 @@ function draw() {
       const q = ribbon[i]; if (q.g > head) break; const r = q.r * (1 + puff * .16), x = r * (q.c * C + q.s * N), z = r * (-q.s * C + q.c * N), w = SIN[(q.g * 5200 - t * 120) & 1023], y = q.y + .018 * w, f = far / (FAR - z * cp - y * sp), X = cx + x * f, Y = cy - (y * cp - z * sp) * f;
       const side = z / q.r, front = side > 0 ? .74 + .26 * side : .20 + .54 * (1 + side) * (1 + side), wave = GLINT[(q.g * 3072 - t * 190) & 1023], tip = Math.exp((q.g - head) * 26) * (s.P < 1 ? 2.2 : 0), v = 760 * front * live * (.58 + 1.0 * wave + tip) * density;
       dot(X, Y, v, v * .74, v * .40); const e = q.w * f, tw = GLINT[(q.p + t * 60) & 1023];                      // a bright thread inside a band of gold dust, denser towards the middle
-      for (let c = 0, n = side > .1 ? 5 : side > -.3 ? 4 : 2; c < n; c++) { const o = c ? SIN[(q.p * (c * 2 + 1) + t * (5 + c * 3)) & 1023] * (c & 1 ? q.d : q.e) * 1.5 : .22 * w, h = v * (c ? .20 + .34 * GLINT[(q.p * (c + 2) + t * 70) & 1023] : .55); dot(X + (c & 1 ? 1.1 : -.9) * q.m * fine, Y + o * e, h, h * (.80 - .14 * Math.abs(o)), h * (.50 - .20 * Math.abs(o))); }
+      for (let c = 0, n = thin < .8 ? 2 : side > .1 ? 5 : side > -.3 ? 4 : 2; c < n; c++) { const o = c ? SIN[(q.p * (c * 2 + 1) + t * (5 + c * 3)) & 1023] * (c & 1 ? q.d : q.e) * 1.5 : .22 * w, h = v * (c ? .20 + .34 * GLINT[(q.p * (c + 2) + t * 70) & 1023] : .55); dot(X + (c & 1 ? 1.1 : -.9) * q.m * fine, Y + o * e, h, h * (.80 - .14 * Math.abs(o)), h * (.50 - .20 * Math.abs(o))); }
       if (q.m > .985 && tw > .3 && side > -.3) rays(X, Y, Math.round(4 * fine), v * tw * .7, v * tw * .56, v * tw * .36);
       if (i % 18 === 0) glow(X, Y, K9, v * 1.35, v * .84, v * .36); hx = X; hy = Y; hz = side;
     }
@@ -519,11 +523,11 @@ function draw() {
   for (const q of team) if (q.o[2] >= 0) drawUnit(q);
   drawFlight(s.dt); present();
 }
-let last = 0, slow = 0, seen = 0, easy = 0, late = 0, bumps = 0, patience = 6;
+let last = 0, slow = 0, seen = 0, easy = 0, late = 0, bumps = 0, patience = 6, share = 1;        // share: how much of the dust is drawn; less than all of it only where even larger pixels are not enough
 function loop(now) {
   requestAnimationFrame(loop); flush(); const raw = now - last; if (!L || raw < (card.open && fly?.k > 1.4 ? 30 : 12)) return; last = now;                    // no point in more than about 60 a second
-  if (raw < 250 && !fly) { slow += raw; if (raw > 30) bumps++; if (++seen === 45) { late = slow / seen > 18.4 || bumps > 1 ? late + 1 : 0; bumps = 0; if (late > 1 && block === finest) { block++; easy = 0; patience *= 2; resize(); } else if (block > finest && slow / seen < 17.4 && ++easy > patience) { block--; resize(); } slow = seen = 0; } }      // too slow: pixels one step larger; back to fine ones once it has run smoothly for a while
-  step(s.dt = clamp(raw / 1000, .001, .05)); draw();
+  if (raw < 250 && !fly) { slow += raw; if (raw > 30) bumps++; if (++seen === 45 || slow > 1000) { late = slow / seen > 18.4 || bumps > 1 ? late + 1 : 0; bumps = 0; if (late > 1 && block === finest) { block++; easy = 0; patience *= 2; resize(); } else if (late > 1 && slow / seen > 24 && share > .4) { share *= .6; late = easy = 0; } else if ((share < 1 || block > finest) && slow / seen < 17.4 && ++easy > patience) { easy = 0; if (share < 1) share = share > .5 ? 1 : .6; else { block--; resize(); } } slow = seen = 0; } }      // too slow: pixels one step larger; back to fine ones once it has run smoothly for a while
+  s.dt = clamp(raw / 1000, .001, .25); for (let rest = s.dt; rest > 1e-6; rest -= .04) step(Math.min(rest, .04)); draw();      // on a slow phone several short steps per picture, so nothing takes longer than it should
 }
 document.body.dataset.state = 'dark'; resize(); say('点一下，把它点亮'); requestAnimationFrame(t => { last = t - 16; loop(t); });
 </script>
