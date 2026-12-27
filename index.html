@@ -28,6 +28,9 @@ button:focus-visible{outline:2px solid #ffc27a;outline-offset:2px}
 dialog{position:fixed;margin:0;padding:12px 12px 0;border:0;border-radius:4px;background:#f6f3ee;color:#2a3147;font:400 17px/1 KaiTi,"Kaiti SC",STKaiti,serif;opacity:1;transition:opacity .28s;max-width:none;max-height:none;overflow:hidden}
 @starting-style{dialog[open]{opacity:0}}
 dialog::backdrop{background:rgba(4,6,14,.55)}
+dialog:not([open]){display:none}
+dialog[open]{display:block;z-index:2}
+#veil{position:fixed;left:0;right:0;top:0;bottom:0;z-index:1;background:rgba(4,6,14,.55)}
 dialog img{display:block;margin:0 auto;background:#dfe3ea}
 dialog p{display:flex;justify-content:space-between;align-items:center;margin:0;height:56px}
 dialog button{height:44px;padding:0 12px;background:none;color:inherit;letter-spacing:.06em;border-radius:6px}
@@ -173,14 +176,16 @@ const db = new Promise((ok, no) => { const r = indexedDB.open('xmas-tree', 1); r
 const store = (mode, f) => db.then(d => new Promise((ok, no) => { const t = d.transaction('photos', mode), r = f(t.objectStore('photos')); t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => no(t.error); }));
 const tell = (text, ms = 5000) => { say(text); clearTimeout(tell.t); tell.t = setTimeout(() => say(''), ms); };
 const label = i => { const b = gifts[i].button, text = photos[i] ? '看照片' : '放照片'; b.title = text; b.setAttribute('aria-label', `第 ${i + 1} 个礼物，${text}`); };
+const viaImage = blob => new Promise((ok, no) => { const m = new Image(), url = URL.createObjectURL(blob); m.onload = () => { m.close = () => URL.revokeObjectURL(url); ok(m); }; m.onerror = () => { URL.revokeObjectURL(url); no(new Error('not a picture')); }; m.src = url; });
+const openPicture = blob => self.createImageBitmap ? createImageBitmap(blob).catch(() => viaImage(blob)) : viaImage(blob);      // the second way is for iOS 14, and for formats only <img> can read
 async function unpack(i, blob) {              // remember the picture, and a few thousand of its points for the flight out of the box
-  const m = await createImageBitmap(blob), n = Math.sqrt(5200 / (m.width * m.height)), w = Math.max(8, Math.round(m.width * n)), h = Math.max(8, Math.round(m.height * n)), k = Object.assign(document.createElement('canvas'), { width: w, height: h }).getContext('2d');
+  const m = await openPicture(blob), n = Math.sqrt(5200 / (m.width * m.height)), w = Math.max(8, Math.round(m.width * n)), h = Math.max(8, Math.round(m.height * n)), k = Object.assign(document.createElement('canvas'), { width: w, height: h }).getContext('2d');
   k.imageSmoothingQuality = 'high'; k.drawImage(m, 0, 0, w, h); if (photos[i]) URL.revokeObjectURL(photos[i].url); photos[i] = { blob, url: URL.createObjectURL(blob), w: m.width, h: m.height, cols: w, rows: h, px: k.getImageData(0, 0, w, h).data }; m.close(); label(i); arrows();
 }
 const arrows = () => { const one = photos.filter(Boolean).length < 2; document.getElementById('prev').hidden = document.getElementById('next').hidden = one; };
 const keepPhoto = async (i, blob) => { const raw = await blob.arrayBuffer(); await store('readwrite', o => o.put(raw, i)); navigator.storage?.persist?.().catch(() => { /* the browser decides by itself then */ }); };
 async function shrink(file) {                 // 1600 pixels are plenty here and keep the store small
-  const m = await createImageBitmap(file), n = Math.min(1, 1600 / Math.max(m.width, m.height)), c = Object.assign(document.createElement('canvas'), { width: Math.max(1, Math.round(m.width * n)), height: Math.max(1, Math.round(m.height * n)) }), k = c.getContext('2d');
+  const m = await openPicture(file), n = Math.min(1, 1600 / Math.max(m.width, m.height)), c = Object.assign(document.createElement('canvas'), { width: Math.max(1, Math.round(m.width * n)), height: Math.max(1, Math.round(m.height * n)) }), k = c.getContext('2d');
   k.fillStyle = '#fff'; k.fillRect(0, 0, c.width, c.height); k.imageSmoothingQuality = 'high'; k.drawImage(m, 0, 0, c.width, c.height); m.close(); return new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(new Error('empty image')), 'image/jpeg', .88));
 }
 async function fillGifts(files, first) {      // the first photo goes where you clicked, the rest into the empty ones
@@ -192,12 +197,17 @@ async function fillGifts(files, first) {      // the first photo goes where you 
   if (broken && !shown) hide();              // so the message below can be seen
   const said = [broken && `${broken} 张打不开，换成 JPG 或 PNG 再试`, spare && `礼物装满了，还有 ${spare} 张没放`, lost && '浏览器没让保存，关掉页面照片就没了'].filter(Boolean).join('；'); if (said) tell(said, 8000);
 }
+if (!card.showModal) {                        // iPhones before iOS 15.4 have no dialog: the same frame over a dark sheet
+  const veil = document.createElement('div'); veil.id = 'veil'; veil.hidden = true; veil.onclick = () => hide(); card.before(veil);
+  Object.defineProperty(card, 'open', { get: () => card.hasAttribute('open') }); card.showModal = () => { card.setAttribute('open', ''); veil.hidden = false; document.getElementById('shut').focus({ preventScroll: true }); };
+  card.close = () => { card.removeAttribute('open'); veil.hidden = true; setTimeout(() => card.dispatchEvent(new Event('close'))); };
+}
 let remind = null;                            // once per visit, after the first photo is put back: these copies are not a backup
 function turn(way) {                          // the next photo along, without putting this one away first
   if (!card.open || fly?.way !== 1) return; let j = slot; do j = (j + way + photos.length) % photos.length; while (!photos[j]); if (j === slot) return;
   swapTo(j);
 }
-function swapTo(j) { if (fly) gifts[fly.i].want = 0; gifts[slot].want = 0; gifts[j].want = 1; slot = j; fly = { i: j, k: 2, way: 1 }; pic.src = photos[j].url; layCard(); pic.classList.remove('turn'); void pic.offsetWidth; pic.classList.add('turn'); }      // the open frame shows another photo
+function swapTo(j) { if (fly) gifts[fly.i].want = 0; gifts[slot].want = 0; gifts[j].want = 1; slot = j; fly = { i: j, k: 1, way: 1, open: true }; pic.src = photos[j].url; layCard(); pic.classList.remove('turn'); void pic.offsetWidth; pic.classList.add('turn'); }      // the open frame shows another photo
 document.getElementById('prev').onclick = () => turn(-1); document.getElementById('next').onclick = () => turn(1);
 card.addEventListener('keydown', e => { if (e.key === 'ArrowLeft') turn(-1); if (e.key === 'ArrowRight') turn(1); });
 { let from = null; pic.addEventListener('pointerdown', e => { from = e.clientX; try { pic.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ } }); pic.addEventListener('pointerup', e => { const d = from === null ? 0 : e.clientX - from; from = null; if (Math.abs(d) > 40) turn(d < 0 ? 1 : -1); }); pic.addEventListener('pointercancel', () => from = null); }
@@ -219,7 +229,7 @@ document.getElementById('take').onclick = () => { const i = slot; const was = ph
 gifts.forEach((_, i) => { label(i); store('readonly', o => o.get(i)).then(b => b && !photos[i] ? unpack(i, b instanceof Blob ? b : new Blob([b], { type: 'image/jpeg' })) : 0).catch(() => { /* nothing saved yet */ }); });
 function drawFlight(dt) {                     // the photo leaves the box as points of light and settles into place
   if (!fly) return; const p = photos[fly.i], g = gifts[fly.i]; fly.k += fly.way * dt / (fly.way > 0 ? .85 : .5);
-  if (fly.way > 0 && fly.k >= 1 && !card.open) { slot = fly.i; layCard(); card.showModal(); } if (fly.way < 0 && fly.k <= 0) { fly = null; g.want = 0; return; } if (fly.k > 1.4) return;
+  if (fly.way > 0 && fly.k >= 1 && !fly.open) { fly.open = true; slot = fly.i; layCard(); card.showModal(); } if (fly.way < 0 && fly.k <= 0) { fly = null; g.want = 0; return; } if (fly.k > 1.4) return;
   const f = frameCard(p), u = per, { cols, rows, px: c } = p;
   for (let j = 0, m = 0; j < rows; j++) for (let i = 0; i < cols; i++, m += 4) {
     const seed = (i * 37 + j * 91) % 97 / 97, e = ease(clamp(fly.k * 1.35 - seed * .35, 0, 1)); if (e <= 0) continue; const tx = (f.x + (i + .5) / cols * f.w) * u, ty = (f.y + (j + .5) / rows * f.h) * u, w = Math.sin(e * Math.PI), v = 3.1 * (.45 + .55 * e) + 3 * w * seed;
@@ -405,7 +415,7 @@ function drawUnit(q) {
 
 /* ---------- the song ---------- */
 /* We Wish You a Merry Christmas (traditional), on a music box computed note by note; no recording involved */
-const song = new Audio('music-box.wav'); song.loop = true; song.preload = 'auto'; let wantSong = true;
+const song = new Audio('music-box.mp3'); song.loop = true; song.preload = 'auto'; let wantSong = true;
 function beat() {                             // the light swells on the first beat of every bar, wider the second time through
   if (song.paused) return 0; const q = 60 / 138, t = song.currentTime - q, bar = 3 * q; return (t < 16 * bar ? .50 : .68) * (.30 + .70 * Math.exp(-((t / bar % 1 + 1) % 1) * 3.4));
 }
@@ -453,7 +463,8 @@ function step(dt) {
   if (s.lit < 0) return;
   s.hv += ((1 - s.top) * 40 - s.hv * 7) * dt; s.top += s.hv * dt;
   if (s.t - s.lit > .8 && s.pen < 1) { s.pen = Math.min(1, s.pen + dt / 5.2); if (s.pen === 1) document.body.dataset.state = 'written'; }
-  if (calm || s.t - s.lit < 1.6) return;
+  if (s.t - s.lit < (calm ? .3 : 1.6)) return;
+  if (calm) { s.u = TAU + (tall ? .74 : .42); s.gal = .9; return; }                                  // reduced motion: he waits beside the tree instead of flying
   s.fv += (.30 + .8 * s.boost - s.fv) * (1 - Math.exp(-dt * .9)); s.boost *= Math.exp(-dt * .8); s.u += s.fv * dt; s.gal += dt * (4 + 17 * s.fv);
   if (s.u > .2 && Math.sin(s.u) > .25 && s.t - s.hello > 6) s.hello = s.t;        // he waves whenever he comes past the front
   const h = s.t - s.hello, goal = h > 0 && h < 3.4 ? .85 + .34 * Math.sin(h * 8.2) : -1.75; s.av += ((goal - s.arm) * 90 - s.av * 17) * dt; s.arm += s.av * dt;
@@ -525,7 +536,7 @@ function draw() {
 }
 let last = 0, slow = 0, seen = 0, easy = 0, late = 0, bumps = 0, patience = 6, share = 1;        // share: how much of the dust is drawn; less than all of it only where even larger pixels are not enough
 function loop(now) {
-  requestAnimationFrame(loop); flush(); const raw = now - last; if (!L || raw < (card.open && fly?.k > 1.4 ? 30 : 12)) return; last = now;                    // no point in more than about 60 a second
+  requestAnimationFrame(loop); flush(); const raw = now - last; if (!L || raw < (card.open && fly?.k > 2 ? 80 : 12)) return; last = now;                    // about 60 a second at most, a dozen behind an open photo
   if (raw < 250 && !fly) { slow += raw; if (raw > 30) bumps++; if (++seen === 45 || slow > 1000) { late = slow / seen > 18.4 || bumps > 1 ? late + 1 : 0; bumps = 0; if (late > 1 && block === finest) { block++; easy = 0; patience *= 2; resize(); } else if (late > 1 && slow / seen > 24 && share > .4) { share *= .6; late = easy = 0; } else if ((share < 1 || block > finest) && slow / seen < 17.4 && ++easy > patience) { easy = 0; if (share < 1) share = share > .5 ? 1 : .6; else { block--; resize(); } } slow = seen = 0; } }      // too slow: pixels one step larger; back to fine ones once it has run smoothly for a while
   s.dt = clamp(raw / 1000, .001, .25); for (let rest = s.dt; rest > 1e-6; rest -= .04) step(Math.min(rest, .04)); draw();      // on a slow phone several short steps per picture, so nothing takes longer than it should
 }
